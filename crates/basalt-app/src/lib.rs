@@ -1,6 +1,7 @@
 //! Shared application operations for the native desktop and CLI.
 
 mod catalog;
+mod client;
 pub use catalog::Metadata;
 mod logging;
 pub use logging::Record;
@@ -14,6 +15,10 @@ pub use tracing::Level;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Client download cancelled. Run the same command to resume.")]
+    Cancelled,
+    #[error("Cannot access Minecraft client files: {0}")]
+    ClientFile(std::io::Error),
     #[error("Metadata request timed out")]
     MetadataTimeout,
     #[error(transparent)]

@@ -1,5 +1,8 @@
-//! Bounded HTTP reads for launcher metadata. Dropping a request future stops
+//! HTTP reads for launcher metadata and verified file transfers. Dropping a request future stops
 //! waiting for a permit, retry timer or response body.
+
+mod download;
+pub use download::Artifact;
 
 use reqwest::{Client, StatusCode, header::RETRY_AFTER};
 use std::{
@@ -16,6 +19,12 @@ const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Download file error: {0}")]
+    File(#[from] std::io::Error),
+    #[error("Downloaded content does not match the expected size or SHA-1")]
+    Integrity,
+    #[error("Server returned an invalid byte range")]
+    Range,
     #[error("HTTP {0}")]
     Status(StatusCode),
     #[error("Metadata exceeds the 16 MiB limit")]
@@ -46,7 +55,8 @@ impl Network {
             ))
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(45))
+            .connect_timeout(Duration::from_secs(45))
+            .read_timeout(Duration::from_secs(45))
             .retry(reqwest::retry::never())
             .build()?;
         Ok(Self::with_client(client))
@@ -81,9 +91,16 @@ impl Network {
     }
 
     pub async fn get(&self, url: &str) -> Result<Vec<u8>, Error> {
+        self.retry(async |delay| self.once(url, delay).await).await
+    }
+
+    async fn retry<T>(
+        &self,
+        mut operation: impl AsyncFnMut(&mut Option<Duration>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         for attempt in 0..10 {
             let mut delay = None;
-            let result = self.once(url, &mut delay).await;
+            let result = operation(&mut delay).await;
             let retry = match &result {
                 Err(Error::Transport(e)) => {
                     e.is_connect() || e.is_timeout() || e.is_body() || e.is_decode()
@@ -91,6 +108,7 @@ impl Network {
                 Err(Error::Status(s)) => {
                     s.is_server_error() || matches!(s.as_u16(), 408 | 425 | 429)
                 }
+                Err(Error::Integrity) => true,
                 _ => false,
             };
             if !retry || attempt == 9 {
@@ -102,13 +120,18 @@ impl Network {
         unreachable!()
     }
 
-    async fn once(&self, url: &str, delay: &mut Option<Duration>) -> Result<Vec<u8>, Error> {
-        let _slot = self
+    async fn permit(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let slot = self
             .slots
             .acquire()
             .await
             .expect("private semaphore never closed");
         self.wait_for_budget().await;
+        slot
+    }
+
+    async fn once(&self, url: &str, delay: &mut Option<Duration>) -> Result<Vec<u8>, Error> {
+        let _slot = self.permit().await;
         let mut response = self.client.get(url).send().await?;
         if response.status() != StatusCode::OK {
             *delay = response

@@ -108,6 +108,7 @@ pub struct Version {
     pub id: String,
     pub main_class: String,
     java_version: Option<Java>,
+    downloads: Option<Downloads>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,7 +117,45 @@ struct Java {
     major_version: u32,
 }
 
+#[derive(Debug, Deserialize)]
+struct Downloads {
+    client: Option<ClientJar>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClientJar {
+    pub sha1: String,
+    pub size: u64,
+    pub url: String,
+}
+
 impl Version {
+    pub fn client(&self) -> Result<&ClientJar, Error> {
+        let client = self
+            .downloads
+            .as_ref()
+            .and_then(|d| d.client.as_ref())
+            .ok_or(Error::Version)?;
+        if client.size == 0
+            || client.sha1.len() != 40
+            || !client.sha1.bytes().all(|b| b.is_ascii_hexdigit())
+            || !Url::parse(&client.url).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && matches!(
+                        url.host_str(),
+                        Some("piston-data.mojang.com" | "launcher.mojang.com")
+                    )
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_none()
+                    && url.path() != "/"
+            })
+        {
+            return Err(Error::Version);
+        }
+        Ok(client)
+    }
+
     pub fn java_major(&self) -> u32 {
         self.java_version
             .as_ref()
@@ -133,7 +172,11 @@ impl Entry {
         if !format!("{:x}", Sha1::digest(bytes)).eq_ignore_ascii_case(&self.sha1) {
             return Err(Error::Checksum);
         }
-        let version: Version = serde_json::from_slice(bytes)?;
+        let mut version: Version = serde_json::from_slice(bytes)?;
+        if let Some(client) = version.downloads.as_mut().and_then(|d| d.client.as_mut()) {
+            client.sha1.make_ascii_lowercase();
+            version.client()?;
+        }
         if version.id != self.id
             || version.main_class.trim().is_empty()
             || version.main_class.contains(char::is_control)

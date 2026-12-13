@@ -31,6 +31,8 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
+    /// Download and verify a Minecraft client JAR without starting it.
+    FetchClient { id: String },
     /// Show the saved development settings.
     Settings,
     /// Save both limits for one section, in MiB.
@@ -58,6 +60,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut session = Session::open()?;
     match cli.command {
+        Some(Command::FetchClient { id }) => {
+            let result = session
+                .fetch_client(&id, async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+            for warning in result.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            writeln!(out, "{}", result.value.display())?;
+            return Ok(());
+        }
         Some(Command::Versions { offline, snapshots }) => {
             let catalog = session.catalog(offline).await?;
             for warning in catalog.warnings {

@@ -10,7 +10,7 @@ basalt-app.workspace = true
 basalt-platform.workspace = true
 
 clap = { version = "4", features = ["derive"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -155,6 +155,13 @@ impl Storage {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    pub fn resume_operation(&self, id: i64) -> Result<(), Error> {
+        self.db
+            .execute("UPDATE operations SET committing=0 WHERE id=?1", [id])
+            .and_then(expect_one)?;
+        Ok(())
+    }
+
     pub fn mark_committing(&self, id: i64) -> Result<(), Error> {
         self.db
             .execute(

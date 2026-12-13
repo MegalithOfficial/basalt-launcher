@@ -124,7 +124,23 @@ impl Tasks {
 
     pub fn start(&mut self, resource: &str, kind: &str, total: u64) -> Result<&Task, Error> {
         let id = self.storage.reserve(resource, kind)?.ok_or(Error::Busy)?;
-        Ok(self.active.entry(id).or_insert_with(|| Task {
+        Ok(self.activate(id, resource, kind, total))
+    }
+
+    /// Resume only after the caller has reconciled any previous commit.
+    pub fn resume(&mut self, id: i64, total: u64) -> Result<&Task, Error> {
+        let index = self
+            .interrupted
+            .iter()
+            .position(|op| op.id == id)
+            .ok_or(Error::InvalidState)?;
+        self.storage.resume_operation(id)?;
+        let pending = self.interrupted.remove(index);
+        Ok(self.activate(id, &pending.resource, &pending.kind, total))
+    }
+
+    fn activate(&mut self, id: i64, resource: &str, kind: &str, total: u64) -> &Task {
+        self.active.entry(id).or_insert_with(|| Task {
             id,
             resource: resource.into(),
             kind: kind.into(),
@@ -132,7 +148,12 @@ impl Tasks {
             completed: 0,
             total,
             cancellation: CancellationToken::new(),
-        }))
+        })
+    }
+
+    /// Dropping a worker future leaves the durable reservation for reconciliation.
+    pub fn interrupt(&mut self, id: i64) -> Result<(), Error> {
+        self.defer(id, Outcome::Failed("Interrupted".into()))
     }
 
     pub fn active(&self) -> impl Iterator<Item = &Task> {
