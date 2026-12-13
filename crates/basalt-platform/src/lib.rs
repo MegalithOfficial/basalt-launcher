@@ -26,6 +26,11 @@ impl Profile {
         Self::open_at(data_dir()?)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn for_test(base: &Path) -> io::Result<Self> {
+        Self::open_at(base.join(APP_ID))
+    }
+
     fn open_at(root: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&root)?;
         if root.symlink_metadata()?.file_type().is_symlink() {
