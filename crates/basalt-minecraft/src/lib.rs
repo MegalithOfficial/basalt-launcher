@@ -1,7 +1,9 @@
 //! Mojang metadata validation. No network, database or window dependencies.
 
 mod assets;
+mod libraries;
 pub use assets::{AssetIndex, AssetObject, AssetPlan};
+pub use libraries::{LibraryFile, LibraryPlan, LibraryTarget};
 
 use basalt_core::Endpoints;
 use serde::Deserialize;
@@ -25,6 +27,8 @@ pub enum Error {
     AssetReference,
     #[error("Invalid Minecraft asset index")]
     Assets,
+    #[error("Invalid or incomplete Minecraft library metadata for {0}")]
+    Library(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +112,7 @@ pub struct Version {
     java_version: Option<Java>,
     downloads: Option<Downloads>,
     asset_index: Option<AssetIndex>,
+    libraries: Option<Vec<libraries::Library>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,6 +166,9 @@ impl Entry {
                 return Err(Error::Version);
             }
             client.url = endpoints.client_url(&client.url).ok_or(Error::Version)?;
+        }
+        for library in version.libraries.iter_mut().flatten() {
+            library.validate(endpoints)?;
         }
         if let Some(index) = &mut version.asset_index {
             index.validate(endpoints)?;

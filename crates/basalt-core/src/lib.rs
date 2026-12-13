@@ -9,6 +9,7 @@ const CURSEFORGE: &str = "https://api.curseforge.com/v1/";
 const MODRINTH_CDN: &str = "https://cdn.modrinth.com/";
 const CURSEFORGE_CDN: &str = "https://mediafilez.forgecdn.net/";
 const CURSEFORGE_EDGE: &str = "https://edge.forgecdn.net/";
+const LIBRARIES: &str = "https://libraries.minecraft.net/";
 const CLIENT: &str = "https://piston-data.mojang.com/";
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
@@ -17,6 +18,7 @@ const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_
 pub struct Endpoints {
     pub manifest: Url,
     pub metadata: Url,
+    pub libraries: Url,
     pub client: Url,
     pub resources: Url,
     pub modrinth: Url,
@@ -33,6 +35,7 @@ impl Default for Endpoints {
             curseforge_cdn: Url::parse(CURSEFORGE_CDN).unwrap(),
             manifest: Url::parse(MANIFEST).unwrap(),
             metadata: Url::parse(METADATA).unwrap(),
+            libraries: Url::parse(LIBRARIES).unwrap(),
             client: Url::parse(CLIENT).unwrap(),
             resources: Url::parse("https://resources.download.minecraft.net/").unwrap(),
             curseforge_web: Url::parse(CURSEFORGE_WEB).unwrap(),
@@ -95,6 +98,7 @@ impl Endpoints {
         for (key, url) in [
             ("manifest", &self.manifest),
             ("metadata", &self.metadata),
+            ("libraries", &self.libraries),
             ("client", &self.client),
             ("resources", &self.resources),
             ("modrinth", &self.modrinth),
@@ -128,6 +132,10 @@ impl Endpoints {
             METADATA,
             "https://launchermeta.mojang.com/",
         )
+    }
+
+    pub fn library_url(&self, raw: &str) -> Option<String> {
+        route(raw, &self.libraries, LIBRARIES, LIBRARIES)
     }
 
     pub fn client_url(&self, raw: &str) -> Option<String> {

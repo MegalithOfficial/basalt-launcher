@@ -1,15 +1,47 @@
 use crate::{Error, Metadata, Session, transfer::Transfer};
-use basalt_minecraft::AssetObject;
+use basalt_minecraft::LibraryTarget;
 use basalt_network::{Artifact, MAX_CONCURRENT_REQUESTS, Network};
 use basalt_platform::check_local_path;
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::{fs::File, io::AsyncWriteExt, sync::OnceCell};
 
-const CACHE: &str = "minecraft-assets";
+struct Object<'a> {
+    sha1: &'a str,
+    size: u64,
+    url: String,
+}
+
+enum Cache {
+    Assets,
+    Libraries,
+}
+
+impl Cache {
+    fn key(&self) -> &'static str {
+        match self {
+            Self::Assets => "minecraft-assets",
+            Self::Libraries => "minecraft-libraries",
+        }
+    }
+
+    fn directory(&self, root: &Path) -> Result<PathBuf, Error> {
+        let mut path = root.to_owned();
+        let parts: &[&str] = match self {
+            Self::Assets => &["assets", "objects"],
+            Self::Libraries => &["libraries"],
+        };
+        for part in parts {
+            path.push(part);
+            check_local_path(&path).map_err(Error::CacheFile)?;
+            std::fs::create_dir_all(&path).map_err(Error::CacheFile)?;
+        }
+        Ok(path)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct AssetProgress {
+pub struct CacheProgress {
     pub verified: usize,
     pub reused: usize,
     pub total: usize,
@@ -24,8 +56,8 @@ impl Session {
         &mut self,
         id: &str,
         cancel: impl Future<Output = ()>,
-        mut report: impl FnMut(AssetProgress),
-    ) -> Result<Metadata<AssetProgress>, Error> {
+        report: impl FnMut(CacheProgress),
+    ) -> Result<Metadata<CacheProgress>, Error> {
         tokio::pin!(cancel);
         let metadata = tokio::select! {
             biased;
@@ -33,26 +65,78 @@ impl Session {
             result = self.assets(id, false) => result?,
         };
         let plan = metadata.value;
-        let assets = self.root().join("assets");
-        let root = assets.join("objects");
-        for directory in [&assets, &root] {
-            check_local_path(directory).map_err(Error::AssetFile)?;
-            std::fs::create_dir_all(directory).map_err(Error::AssetFile)?;
-        }
-        let mut progress = AssetProgress {
-            total: plan.objects.len(),
-            total_bytes: plan.total_bytes,
+        let endpoints = self.endpoints.clone();
+        let objects = plan.objects.iter().map(|object| Object {
+            sha1: object.sha1(),
+            size: object.size,
+            url: object.url(&endpoints),
+        });
+        let value = self
+            .fetch_objects(Cache::Assets, objects, plan.total_bytes, cancel, report)
+            .await?;
+        Ok(Metadata {
+            value,
+            warnings: metadata.warnings,
+        })
+    }
+
+    pub async fn fetch_libraries(
+        &mut self,
+        id: &str,
+        cancel: impl Future<Output = ()>,
+        report: impl FnMut(CacheProgress),
+    ) -> Result<Metadata<CacheProgress>, Error> {
+        tokio::pin!(cancel);
+        let metadata = tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(Error::Cancelled),
+            result = self.version(id, false) => result?,
+        };
+        let version = basalt_platform::os_version();
+        let plan = metadata.value.libraries(LibraryTarget {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            version: version.as_deref(),
+        })?;
+        let objects = plan.files.values().map(|file| Object {
+            sha1: &file.sha1,
+            size: file.size,
+            url: file.url.clone(),
+        });
+        let value = self
+            .fetch_objects(Cache::Libraries, objects, plan.total_bytes, cancel, report)
+            .await?;
+        Ok(Metadata {
+            value,
+            warnings: metadata.warnings,
+        })
+    }
+
+    async fn fetch_objects<'a>(
+        &mut self,
+        cache: Cache,
+        mut queue: impl ExactSizeIterator<Item = Object<'a>>,
+        total_bytes: u64,
+        cancel: impl Future<Output = ()>,
+        mut report: impl FnMut(CacheProgress),
+    ) -> Result<CacheProgress, Error> {
+        tokio::pin!(cancel);
+        let root = cache.directory(self.root())?;
+        let key = cache.key();
+        let mut progress = CacheProgress {
+            total: queue.len(),
+            total_bytes,
             ..Default::default()
         };
         let previous = self
             .tasks
             .interrupted()
             .iter()
-            .find(|op| op.kind == CACHE && op.resource == CACHE)
+            .find(|op| op.kind == key && op.resource == key)
             .map(|op| op.id);
         let task = match previous {
-            Some(id) => self.tasks.resume(id, plan.total_bytes)?,
-            None => self.tasks.start(CACHE, CACHE, plan.total_bytes)?,
+            Some(id) => self.tasks.resume(id, total_bytes)?,
+            None => self.tasks.start(key, key, total_bytes)?,
         };
         let id = task.id();
         let stop = task.cancellation();
@@ -60,13 +144,12 @@ impl Session {
             tasks: &mut self.tasks,
             id,
         };
-        let mut queue = plan.objects.iter();
         let mut workers = FuturesUnordered::new();
         let mut outcome = loop {
             while workers.len() < MAX_CONCURRENT_REQUESTS {
                 let Some(object) = queue.next() else { break };
                 workers.push(fetch_object(
-                    &self.endpoints,
+                    &cache,
                     &self.network,
                     &root,
                     object,
@@ -96,41 +179,40 @@ impl Session {
         stop.cancel();
         while let Some(result) = workers.next().await {
             if matches!(outcome, Err(Error::Cancelled))
-                && matches!(result, Err(Error::AssetFile(_)))
+                && matches!(result, Err(Error::CacheFile(_)))
             {
                 outcome = result.map(|_| ());
             }
         }
         guard.finish(outcome)?;
-        Ok(Metadata {
-            value: progress,
-            warnings: metadata.warnings,
-        })
+        Ok(progress)
     }
 }
 
 async fn fetch_object(
-    endpoints: &crate::Endpoints,
+    cache: &Cache,
     network: &OnceCell<Network>,
     root: &Path,
-    object: &AssetObject,
+    object: Object<'_>,
     cancel: impl Future<Output = ()>,
 ) -> Result<(u64, bool), Error> {
     tokio::pin!(cancel);
-    let sha1 = object.sha1();
+    let sha1 = object.sha1;
     let directory = root.join(&sha1[..2]);
-    let destination = directory.join(sha1);
+    let destination = match cache {
+        Cache::Assets => directory.join(sha1),
+        Cache::Libraries => directory.join(format!("{sha1}.jar")),
+    };
     let partial = destination.with_extension("part");
-    let url = object.url(endpoints);
     let spec = Artifact {
-        url: &url,
+        url: &object.url,
         size: object.size,
         sha1,
     };
     let prepare = async {
-        check_local_path(&directory).map_err(Error::AssetFile)?;
-        std::fs::create_dir_all(&directory).map_err(Error::AssetFile)?;
-        check_local_path(&destination).map_err(Error::AssetFile)?;
+        check_local_path(&directory).map_err(Error::CacheFile)?;
+        std::fs::create_dir_all(&directory).map_err(Error::CacheFile)?;
+        check_local_path(&destination).map_err(Error::CacheFile)?;
         match File::open(&destination).await {
             Ok(mut file) => {
                 if spec.matches(&mut file).await? {
@@ -138,12 +220,12 @@ async fn fetch_object(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::AssetFile(e)),
+            Err(e) => return Err(Error::CacheFile(e)),
         }
-        check_local_path(&partial).map_err(Error::AssetFile)?;
+        check_local_path(&partial).map_err(Error::CacheFile)?;
         let file = crate::transfer::open_partial(&partial)
             .await
-            .map_err(Error::AssetFile)?;
+            .map_err(Error::CacheFile)?;
         let net = network.get_or_try_init(|| async { Network::new() }).await?;
         Ok::<_, Error>(Some((file, net)))
     };
@@ -161,10 +243,10 @@ async fn fetch_object(
         status = net.download(&spec, &mut file, |_| {}) => status.map_err(Error::Network),
     };
     if let Err(error) = result {
-        file.flush().await.map_err(Error::AssetFile)?;
+        file.flush().await.map_err(Error::CacheFile)?;
         return Err(error);
     }
     drop(file);
-    std::fs::rename(partial, destination).map_err(Error::AssetFile)?;
+    std::fs::rename(partial, destination).map_err(Error::CacheFile)?;
     Ok((spec.size, false))
 }

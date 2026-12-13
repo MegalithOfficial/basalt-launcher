@@ -466,3 +466,61 @@ async fn curseforge_splits_after_deduplication_and_matches_out_of_order_batches(
 }
 
 mod imports;
+
+#[tokio::test]
+async fn library_mirror_fetches_shared_content_once_and_repairs_corrupt_jar() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    let server = Server::bind().await;
+    session
+        .save_endpoints(Endpoints {
+            manifest: server.url("/manifest"),
+            metadata: server.url("/meta"),
+            libraries: server.url("/mirror/libs"),
+            ..Default::default()
+        })
+        .unwrap();
+    let hash = digest("jar");
+    let artifact = json!({"sha1":hash,"size":3,"path":"../escape.jar",
+        "url":"https://libraries.minecraft.net/pkg/example.jar"});
+    let version = json!({"id":"v","mainClass":"Main","libraries":[
+        {"name":"a","downloads":{"artifact":artifact}},
+        {"name":"b","downloads":{"artifact":artifact}}
+    ]})
+    .to_string();
+    let result = run(session.fetch_libraries("v", pending(), |_| {}), async {
+        server
+            .serve("/manifest", &manifest(&[("v", &version)]))
+            .await;
+        server.serve("/meta/v.json", &version).await;
+        server.serve("/mirror/libs/pkg/example.jar", "jar").await;
+    })
+    .await
+    .unwrap()
+    .value;
+    assert_eq!(
+        (result.verified, result.reused, result.total_bytes),
+        (1, 0, 3)
+    );
+    let path = session
+        .root()
+        .join("libraries")
+        .join(&hash[..2])
+        .join(format!("{hash}.jar"));
+    assert_eq!(fs::read(&path).unwrap(), b"jar");
+    drop(session);
+    let mut session = open(&dir);
+    let cached = run(session.fetch_libraries("v", pending(), |_| {}), async {})
+        .await
+        .unwrap();
+    assert_eq!(cached.value.reused, 1);
+    fs::write(&path, b"bad").unwrap();
+    let repaired = run(
+        session.fetch_libraries("v", pending(), |_| {}),
+        server.serve("/mirror/libs/pkg/example.jar", "jar"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repaired.value.reused, 0);
+    assert_eq!(fs::read(path).unwrap(), b"jar");
+}

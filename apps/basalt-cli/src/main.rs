@@ -24,6 +24,8 @@ enum Command {
         #[arg(long)]
         metadata: Option<String>,
         #[arg(long)]
+        libraries: Option<String>,
+        #[arg(long)]
         client: Option<String>,
         #[arg(long)]
         resources: Option<String>,
@@ -87,6 +89,8 @@ enum Command {
     },
     /// Download verified asset objects into the shared development cache.
     FetchAssets { id: String },
+    /// Verify vanilla libraries for this platform without extracting or launching them.
+    FetchLibraries { id: String },
     /// Download and verify a Minecraft client JAR without starting it.
     FetchClient { id: String },
     /// Show the saved development settings.
@@ -165,6 +169,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             modrinth,
             curseforge,
             curseforge_web,
+            libraries,
             modrinth_cdn,
             curseforge_cdn,
             reset,
@@ -184,6 +189,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (&mut urls.modrinth, modrinth),
                 (&mut urls.curseforge, curseforge),
                 (&mut urls.curseforge_web, curseforge_web),
+                (&mut urls.libraries, libraries),
                 (&mut urls.modrinth_cdn, modrinth_cdn),
                 (&mut urls.curseforge_cdn, curseforge_cdn),
             ] {
@@ -208,6 +214,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     urls.curseforge_web,
                     defaults.curseforge_web,
                 ),
+                ("libraries", urls.libraries, defaults.libraries),
                 ("modrinth-cdn", urls.modrinth_cdn, defaults.modrinth_cdn),
                 (
                     "curseforge-cdn",
@@ -312,20 +319,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Some(Command::FetchAssets { id }) => {
-            let result = session
-                .fetch_assets(
-                    &id,
-                    async {
-                        let _ = tokio::signal::ctrl_c().await;
-                    },
-                    |p| {
-                        if p.verified % 100 == 0 {
-                            eprintln!("Verified {}/{} files", p.verified, p.total);
-                        }
-                    },
-                )
-                .await?;
+        Some(command @ (Command::FetchAssets { .. } | Command::FetchLibraries { .. })) => {
+            let cancel = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            let report = |p: basalt_app::CacheProgress| {
+                if p.verified.is_multiple_of(100) {
+                    eprintln!("Verified {}/{} files", p.verified, p.total);
+                }
+            };
+            let result = match command {
+                Command::FetchAssets { id } => session.fetch_assets(&id, cancel, report).await?,
+                Command::FetchLibraries { id } => {
+                    session.fetch_libraries(&id, cancel, report).await?
+                }
+                _ => unreachable!(),
+            };
             for warning in result.warnings {
                 eprintln!("Warning: {warning}");
             }

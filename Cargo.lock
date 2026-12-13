@@ -670,6 +670,7 @@ name = "basalt-minecraft"
 version = "0.1.0"
 dependencies = [
  "basalt-core",
+ "regex",
  "serde",
  "serde_json",
  "sha1",
@@ -710,6 +711,7 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "open",
+ "sysinfo",
  "tempfile",
 ]
 

@@ -7,6 +7,26 @@ use std::path::{Path, PathBuf};
 pub const APP_ID: &str = "com.megalithofficial.basalt-launcher.dev";
 pub const APP_NAME: &str = "Basalt Dev";
 
+pub fn os_version() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        sysinfo::System::kernel_version()
+    } else {
+        let version = sysinfo::System::os_version()?;
+        if cfg!(windows) {
+            return windows_java_version(&version).map(str::to_owned);
+        }
+        Some(version)
+    }
+}
+
+// sysinfo reports the marketing version and build, Java uses NT major.minor.
+fn windows_java_version(version: &str) -> Option<&'static str> {
+    match version.split_whitespace().next()? {
+        "10" | "11" => Some("10.0"),
+        _ => None,
+    }
+}
+
 pub fn downloads_dir() -> io::Result<PathBuf> {
     dirs::download_dir()
         .filter(|path| path.is_absolute())
@@ -102,6 +122,14 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_versions_match_java_rule_inputs() {
+        for version in ["10 (19045)", "11 (22631)"] {
+            assert_eq!(windows_java_version(version), Some("10.0"));
+        }
+        assert_eq!(windows_java_version("0 ()"), None);
+    }
 
     #[test]
     fn native_builds_use_the_development_identity() {

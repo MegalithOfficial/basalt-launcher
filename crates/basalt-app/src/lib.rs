@@ -11,7 +11,7 @@ mod logging;
 mod packwiz;
 mod transfer;
 
-pub use assets::AssetProgress;
+pub use assets::CacheProgress;
 pub use basalt_core::Endpoints;
 pub use basalt_instances::Instance;
 pub use browser::{BrowserDownload, DownloadWatch};
@@ -46,8 +46,8 @@ pub enum Error {
     Content(#[from] basalt_content::Error),
     #[error("Operation cancelled.")]
     Cancelled,
-    #[error("Cannot access Minecraft asset files: {0}")]
-    AssetFile(std::io::Error),
+    #[error("Cannot access Minecraft cache files: {0}")]
+    CacheFile(std::io::Error),
     #[error("Cannot access Minecraft client files: {0}")]
     ClientFile(std::io::Error),
     #[error("Metadata request timed out")]
