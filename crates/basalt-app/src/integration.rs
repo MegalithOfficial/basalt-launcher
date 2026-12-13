@@ -569,16 +569,43 @@ async fn java_fallback_follows_one_signed_redirect_and_rejects_bad_digest() {
 }
 
 #[cfg(unix)]
+fn cached_java_instance(session: &Session) -> String {
+    let instance = basalt_instances::Import::plan(
+        session.root(),
+        "A",
+        [
+            ("minecraft".into(), "v".into()),
+            ("fabric".into(), "0.16.0".into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let version =
+        json!({"id":"v","mainClass":"Main","javaVersion":{"majorVersion":17}}).to_string();
+    session
+        .storage
+        .cache_metadata(
+            "mojang/manifest-v2",
+            manifest(&[("v", &version)]).as_bytes(),
+        )
+        .unwrap();
+    session
+        .storage
+        .cache_metadata("mojang/version/v", version.as_bytes())
+        .unwrap();
+    instance.create().unwrap();
+    instance.prepare(b"{}").unwrap();
+    instance.publish().unwrap();
+    instance.instance.id
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn installed_java_is_recovered_offline_and_pinned_only_to_the_selected_instance() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let mut session = open(&dir);
-    let instance = basalt_instances::Import::plan(session.root(), "A", Default::default()).unwrap();
-    instance.create().unwrap();
-    instance.prepare(b"{}").unwrap();
-    instance.publish().unwrap();
-    let id = instance.instance.id;
+    let id = cached_java_instance(&session);
     let target = basalt_java::Target::current(17).unwrap();
     let root = session.root().join("runtimes").join(target.key());
     let backup = root.with_extension("previous");
@@ -594,10 +621,14 @@ async fn installed_java_is_recovered_offline_and_pinned_only_to_the_selected_ins
     assert_eq!(installed, root.join("bin/java"));
     assert!(!backup.exists());
     assert_eq!(session.instance_java(&id).unwrap(), None);
-    session
-        .install_java(17, Some(&id), pending())
+    let runtime = session
+        .install_instance_java(&id, pending())
         .await
-        .unwrap();
+        .unwrap()
+        .value;
+    assert_eq!(runtime.major, 17);
+    assert_eq!(runtime.path, installed);
+    assert!(session.network.get().is_none());
     drop(session);
     let mut session = open(&dir);
     assert_eq!(session.instance_java(&id).unwrap(), Some(installed.clone()));
@@ -606,4 +637,110 @@ async fn installed_java_is_recovered_offline_and_pinned_only_to_the_selected_ins
         Err(Error::Cancelled)
     ));
     assert_eq!(session.instance_java(&id).unwrap(), Some(installed));
+}
+
+#[tokio::test]
+async fn invalid_instance_java_requests_do_not_start_network_or_change_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    for versions in [
+        Default::default(),
+        [("minecraft".to_owned(), "v".to_owned())].into(),
+    ] {
+        let instance = basalt_instances::Import::plan(session.root(), "Test", versions).unwrap();
+        instance.create().unwrap();
+        instance.prepare(b"{}").unwrap();
+        instance.publish().unwrap();
+        let id = instance.instance.id;
+        if instance.instance.versions.is_empty() {
+            assert!(matches!(
+                session.install_instance_java(&id, pending()).await,
+                Err(Error::MissingMinecraft(_))
+            ));
+        } else {
+            assert!(matches!(
+                session.java_status(Some("other"), Some(&id), false).await,
+                Err(Error::VersionMismatch { .. })
+            ));
+            assert!(matches!(
+                session.java_status(None, Some(&id), true).await,
+                Err(Error::NotCached(_))
+            ));
+        }
+        assert!(session.instance_java(&id).unwrap().is_none());
+    }
+    assert!(matches!(
+        session.install_instance_java("../unknown", pending()).await,
+        Err(Error::UnknownInstance(_))
+    ));
+    assert!(session.network.get().is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn java_choice_survives_failed_replacement_and_falls_back_without_overwriting_bad_rows() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    let id = cached_java_instance(&session);
+    let java = |major| {
+        let root = dir
+            .path()
+            .join(basalt_platform::APP_ID)
+            .join("runtimes")
+            .join(basalt_java::Target::current(major).unwrap().key());
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let path = root.join("bin/java");
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho 'openjdk version \"{major}.0.1\"' >&2\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let global = java(21);
+    let local = java(8);
+    session.select_java(None, Some(&global)).await.unwrap();
+    session.select_java(Some(&id), Some(&local)).await.unwrap();
+    let unknown = dir.path().join("unknown");
+    fs::write(&unknown, "#!/bin/sh\ntouch unexpected\n").unwrap();
+    fs::set_permissions(&unknown, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        session.select_java(Some(&id), Some(&unknown)).await,
+        Err(Error::UnknownJava)
+    ));
+    assert!(!dir.path().join("unexpected").exists());
+    drop(session);
+    let mut session = open(&dir);
+    let status = session.java_status(None, Some(&id), true).await.unwrap();
+    assert!(!status.value.compatible());
+    assert_eq!(status.value.selected.unwrap().path, local);
+    let key = format!("instance-java/{id}");
+    session.storage.save_preference(&key, "{}").unwrap();
+    let status = session.java_status(None, Some(&id), true).await.unwrap();
+    assert_eq!(status.value.selected.unwrap().path, global);
+    assert!(
+        status
+            .warnings
+            .iter()
+            .any(|s| s.contains("Invalid instance"))
+    );
+    assert_eq!(
+        session.storage.preference(&key).unwrap().as_deref(),
+        Some("{}")
+    );
+    session.select_java(Some(&id), None).await.unwrap();
+    assert!(session.instance_java(&id).unwrap().is_none());
+    let inherited = session.java_status(None, Some(&id), true).await.unwrap();
+    assert_eq!(inherited.value.selected.unwrap().path, global);
+    session.storage.save_preference("java-path", "{}").unwrap();
+    let auto = session.java_status(None, Some(&id), true).await.unwrap();
+    assert!(auto.value.compatible());
+    assert!(auto.warnings.iter().any(|s| s.contains("Invalid global")));
+    assert_eq!(
+        session.storage.preference("java-path").unwrap().as_deref(),
+        Some("{}")
+    );
+    assert!(session.network.get().is_none());
 }

@@ -65,17 +65,27 @@ enum Command {
     },
     /// Detect and probe system and managed Java runtimes.
     ListJava,
-    /// Check Java compatibility for a Minecraft version.
+    /// Choose a detected Java globally or for one instance. Reset to inherit the default.
+    SelectJava {
+        #[arg(required_unless_present = "reset", conflicts_with = "reset")]
+        path: Option<std::path::PathBuf>,
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Check Java compatibility for a Minecraft version or an imported instance.
     JavaStatus {
-        version: String,
+        #[arg(required_unless_present = "instance")]
+        version: Option<String>,
         #[arg(long)]
         instance: Option<String>,
         #[arg(long)]
         offline: bool,
     },
-    /// Install managed Temurin runtimes, optionally selecting one for an instance.
+    /// Install Temurin. With --instance, omit the major to use the Minecraft requirement.
     InstallJava {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "instance")]
         majors: Vec<u32>,
         #[arg(long)]
         instance: Option<String>,
@@ -392,13 +402,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        Some(Command::SelectJava { path, instance, .. }) => {
+            session
+                .select_java(instance.as_deref(), path.as_deref())
+                .await?;
+            return Ok(());
+        }
         Some(Command::JavaStatus {
             version,
             instance,
             offline,
         }) => {
             let result = session
-                .java_status(&version, instance.as_deref(), offline)
+                .java_status(version.as_deref(), instance.as_deref(), offline)
                 .await?;
             for warning in result.warnings {
                 eprintln!("Warning: {warning}");
@@ -419,6 +435,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             mut majors,
             instance,
         }) => {
+            if let Some(id) = instance.as_deref()
+                && majors.is_empty()
+            {
+                let result = session.install_instance_java(id, interrupt()).await?;
+                for warning in result.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                writeln!(
+                    out,
+                    "Java {}\t{}",
+                    result.value.major,
+                    result.value.path.display()
+                )?;
+                return Ok(());
+            }
             majors.sort_unstable();
             majors.dedup();
             if instance.is_some() && majors.len() != 1 {

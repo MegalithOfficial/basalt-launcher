@@ -2,7 +2,7 @@ use crate::{Error, Metadata, Session, transfer::Transfer};
 pub use basalt_java::Runtime;
 use basalt_java::{Download, Staging, Target};
 use basalt_network::Network;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const INSTALL: &str = "java-install";
 
@@ -19,43 +19,160 @@ impl JavaStatus {
     }
 }
 
+fn java_key(instance: Option<&str>) -> String {
+    instance.map_or_else(|| "java-path".into(), |id| format!("instance-java/{id}"))
+}
+
+fn save_pin(
+    storage: &crate::Storage,
+    instance: Option<&str>,
+    path: Option<&Path>,
+) -> Result<(), Error> {
+    let json = serde_json::to_string(&path).map_err(|e| Error::Settings("java-path", e))?;
+    storage.save_preference(&java_key(instance), &json)?;
+    Ok(())
+}
+
 impl Session {
+    fn instance(&self, id: &str) -> Result<crate::Instance, Error> {
+        basalt_instances::get(self.root(), id)
+            .map_err(Error::Instance)?
+            .ok_or_else(|| Error::UnknownInstance(id.to_owned()))
+    }
+
     pub async fn list_java(&self) -> Result<Vec<Runtime>, Error> {
-        Ok(basalt_java::discover(self.root(), None).await?)
+        Ok(basalt_java::discover(self.root()).await?)
+    }
+
+    fn java_pin(&self, instance: Option<&str>) -> Result<Option<PathBuf>, Error> {
+        let Some(raw) = self.storage.preference(&java_key(instance))? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw).map_err(|e| Error::Settings("java-path", e))
+    }
+
+    pub async fn select_java(
+        &mut self,
+        instance: Option<&str>,
+        path: Option<&Path>,
+    ) -> Result<(), Error> {
+        if let Some(id) = instance {
+            self.instance(id)?;
+        }
+        // Only probe known installation locations. An arbitrary selection is
+        // never passed as an executable to discovery.
+        let selected = if let Some(path) = path {
+            let canonical = path.canonicalize().map_err(|_| Error::UnknownJava)?;
+            if !self.list_java().await?.iter().any(|r| r.path == canonical) {
+                return Err(Error::UnknownJava);
+            }
+            Some(canonical)
+        } else {
+            None
+        };
+        save_pin(&self.storage, instance, selected.as_deref())
+    }
+
+    async fn java_requirement(
+        &self,
+        requested: Option<&str>,
+        instance: Option<&str>,
+        offline: bool,
+    ) -> Result<Metadata<u32>, Error> {
+        let version = if let Some(id) = instance {
+            let item = self.instance(id)?;
+            let actual = item
+                .versions
+                .get("minecraft")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| Error::MissingMinecraft(id.into()))?;
+            if let Some(requested) = requested
+                && requested != actual
+            {
+                return Err(Error::VersionMismatch {
+                    actual: actual.clone(),
+                    requested: requested.into(),
+                });
+            }
+            actual.clone()
+        } else {
+            requested.ok_or(Error::MissingVersion)?.to_owned()
+        };
+        let metadata = self.version(&version, offline).await?;
+        Ok(Metadata {
+            value: metadata.value.java_major(),
+            warnings: metadata.warnings,
+        })
     }
 
     pub async fn java_status(
         &self,
-        version: &str,
+        version: Option<&str>,
         instance: Option<&str>,
         offline: bool,
     ) -> Result<Metadata<JavaStatus>, Error> {
-        let pinned = instance
-            .map(|id| self.instance_java(id))
-            .transpose()?
-            .flatten();
-        let mut version = self.version(version, offline).await?;
-        let required = version.value.java_major();
-        let found = basalt_java::discover(self.root(), pinned.clone()).await?;
-        let selected = basalt_java::select(&found, required, pinned.as_deref()).cloned();
-        if let Some(path) = pinned
-            && !selected
-                .as_ref()
-                .is_some_and(|java| Some(&java.path) == path.canonicalize().ok().as_ref())
-        {
-            version.warnings.push(format!(
-                "Pinned Java could not be run at {}. Using automatic detection.",
+        let Metadata {
+            value: required,
+            mut warnings,
+        } = self.java_requirement(version, instance, offline).await?;
+        let found = self.list_java().await?;
+        let mut selected = None;
+        for scope in instance.map(Some).into_iter().chain([None]) {
+            let path = match self.java_pin(scope) {
+                Ok(Some(path)) => path,
+                Ok(None) => continue,
+                Err(Error::Settings(_, _)) => {
+                    let source = if scope.is_some() {
+                        "instance"
+                    } else {
+                        "global"
+                    };
+                    warnings.push(format!(
+                        "Invalid {source} Java preference. Trying the next preference."
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(runtime) = found.iter().find(|r| r.path == path) {
+                selected = Some(runtime);
+                break;
+            }
+            warnings.push(format!(
+                "Saved Java unavailable at {}. Trying the next preference.",
                 path.display()
             ));
         }
+        let selected = selected
+            .or_else(|| basalt_java::select(&found, required))
+            .cloned();
         if let Some(java) = &selected
             && java.major > required
         {
-            version.warnings.push(format!("Selected Java {} is newer than Java {required}. Older modpacks may require the exact major.",java.major));
+            warnings.push(format!("Selected Java {} is newer than Java {required}. Older modpacks may require the exact major.", java.major));
         }
         Ok(Metadata {
             value: JavaStatus { required, selected },
-            warnings: version.warnings,
+            warnings,
+        })
+    }
+
+    pub async fn install_instance_java(
+        &mut self,
+        id: &str,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Metadata<Runtime>, Error> {
+        tokio::pin!(cancel);
+        let metadata = tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(Error::Cancelled),
+            result = self.java_requirement(None, Some(id), false) => result?,
+        };
+        let major = metadata.value;
+        let path = self.install_java(major, Some(id), cancel).await?;
+        Ok(Metadata {
+            value: Runtime { major, path },
+            warnings: metadata.warnings,
         })
     }
 
@@ -78,13 +195,8 @@ impl Session {
     }
 
     pub fn instance_java(&self, id: &str) -> Result<Option<PathBuf>, Error> {
-        if !self.instances()?.iter().any(|item| item.id == id) {
-            return Err(Error::UnknownInstance(id.to_owned()));
-        }
-        self.storage
-            .preference(&format!("instance-java/{id}"))?
-            .map(|raw| serde_json::from_str(&raw).map_err(|e| Error::Settings("instance-java", e)))
-            .transpose()
+        self.instance(id)?;
+        self.java_pin(Some(id))
     }
 
     pub async fn install_java(
@@ -94,10 +206,8 @@ impl Session {
         cancel: impl Future<Output = ()>,
     ) -> Result<PathBuf, Error> {
         let target = Target::current(major)?;
-        if let Some(id) = instance
-            && !self.instances()?.iter().any(|item| item.id == id)
-        {
-            return Err(Error::UnknownInstance(id.to_owned()));
+        if let Some(id) = instance {
+            self.instance(id)?;
         }
         let root = Target::runtimes(self.root())?;
         let key = target.key();
@@ -118,10 +228,7 @@ impl Session {
         };
         let pin = |path: PathBuf| -> Result<PathBuf, Error> {
             if let Some(id) = instance {
-                let json = serde_json::to_string(&path)
-                    .map_err(|e| Error::Settings("instance-java", e))?;
-                self.storage
-                    .save_preference(&format!("instance-java/{id}"), &json)?;
+                save_pin(&self.storage, Some(id), Some(&path))?;
             }
             Ok(path)
         };

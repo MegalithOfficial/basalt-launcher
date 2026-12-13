@@ -74,9 +74,9 @@ fn managed_path(managed: &Path, path: &Path) -> bool {
             .all(|p| basalt_platform::check_local_path(p).is_ok())
 }
 
-fn candidates(managed: &Path, explicit: Option<PathBuf>) -> Vec<PathBuf> {
+fn candidates(managed: &Path) -> Vec<PathBuf> {
     let binary = if cfg!(windows) { "java.exe" } else { "java" };
-    let mut files: Vec<_> = explicit.into_iter().collect();
+    let mut files = Vec::new();
     if let Some(home) = env::var_os("JAVA_HOME") {
         files.push(PathBuf::from(home).join("bin").join(binary));
     }
@@ -152,13 +152,10 @@ fn candidates(managed: &Path, explicit: Option<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-pub async fn discover(
-    profile: &Path,
-    explicit: Option<PathBuf>,
-) -> Result<Vec<Runtime>, crate::Error> {
+pub async fn discover(profile: &Path) -> Result<Vec<Runtime>, crate::Error> {
     let managed = profile.join("runtimes");
     basalt_platform::check_local_path(&managed)?;
-    let mut paths = tokio::task::spawn_blocking(move || candidates(&managed, explicit))
+    let mut paths = tokio::task::spawn_blocking(move || candidates(&managed))
         .await?
         .into_iter()
         .enumerate();
@@ -185,22 +182,13 @@ pub async fn discover(
     Ok(found.into_iter().map(|(_, runtime)| runtime).collect())
 }
 
-/// A pinned Java always wins. Without a suitable runtime, return the newest
-/// detected version so callers can explain what is missing.
-pub fn select<'a>(
-    runtimes: &'a [Runtime],
-    required: u32,
-    pinned: Option<&Path>,
-) -> Option<&'a Runtime> {
-    pinned
-        .and_then(|p| p.canonicalize().ok())
-        .and_then(|p| runtimes.iter().find(|r| r.path == p))
-        .or_else(|| {
-            runtimes
-                .iter()
-                .filter(|r| r.major >= required)
-                .min_by_key(|r| r.major)
-        })
+/// Prefer the nearest suitable major. If none qualify, expose the newest
+/// detected runtime so callers can explain what is missing.
+pub fn select(runtimes: &[Runtime], required: u32) -> Option<&Runtime> {
+    runtimes
+        .iter()
+        .filter(|r| r.major >= required)
+        .min_by_key(|r| r.major)
         .or_else(|| runtimes.iter().max_by_key(|r| r.major))
 }
 
@@ -209,7 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_symlink_is_not_a_valid_candidate_even_if_pinned() {
+    fn managed_symlink_is_not_a_valid_candidate() {
         let dir = tempfile::tempdir().unwrap();
         let managed = dir.path().join("runtimes");
         let java = managed
@@ -219,6 +207,6 @@ mod tests {
         let outside = dir.path().join("other");
         fs::write(&outside, b"other").unwrap();
         std::os::unix::fs::symlink(&outside, &java).unwrap();
-        assert!(!candidates(&managed, Some(java)).contains(&outside.canonicalize().unwrap()));
+        assert!(!candidates(&managed).contains(&outside.canonicalize().unwrap()));
     }
 }

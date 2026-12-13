@@ -36,6 +36,14 @@ pub enum Error {
     Java(#[from] basalt_java::Error),
     #[error("Unknown instance: {0}")]
     UnknownInstance(String),
+    #[error("Instance {0} has no Minecraft version")]
+    MissingMinecraft(String),
+    #[error("Instance uses Minecraft {actual}, not {requested}")]
+    VersionMismatch { actual: String, requested: String },
+    #[error("No Minecraft version or instance selected")]
+    MissingVersion,
+    #[error("Select a working Java executable from list-java")]
+    UnknownJava,
     #[error("Cannot open CurseForge or watch Downloads: {0}")]
     Browser(std::io::Error),
     #[error("CurseForge requires a browser download for {0}")]

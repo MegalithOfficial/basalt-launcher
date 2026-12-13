@@ -32,6 +32,18 @@ fn library(root: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+pub fn get(root: &Path, id: &str) -> io::Result<Option<Instance>> {
+    if Uuid::parse_str(id).is_err() {
+        return Ok(None);
+    }
+    let directory = library(root)?.join(id);
+    check_local_path(&directory)?;
+    if !directory.try_exists()? {
+        return Ok(None);
+    }
+    read_instance(&directory, id).map(Some)
+}
+
 pub fn list(root: &Path) -> io::Result<Vec<Instance>> {
     let directory = library(root)?;
     if !directory.try_exists()? {

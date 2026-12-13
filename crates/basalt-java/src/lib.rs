@@ -255,9 +255,9 @@ mod tests {
             major,
             path: format!("java-{major}").into(),
         });
-        assert_eq!(select(&runtimes, 17, None).unwrap().major, 17);
-        assert_eq!(select(&runtimes, 18, None).unwrap().major, 21);
-        assert_eq!(select(&runtimes, 26, None).unwrap().major, 25);
+        assert_eq!(select(&runtimes, 17).unwrap().major, 17);
+        assert_eq!(select(&runtimes, 18).unwrap().major, 21);
+        assert_eq!(select(&runtimes, 26).unwrap().major, 25);
     }
 
     #[test]
