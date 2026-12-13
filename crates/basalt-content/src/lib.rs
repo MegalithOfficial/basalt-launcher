@@ -19,6 +19,10 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("Unexpected or duplicate project")]
     Unexpected,
+    #[error("Missing, duplicate or mismatched CurseForge file {0}")]
+    File(u64),
+    #[error("CurseForge file {0} is unavailable to third-party launchers")]
+    Restricted(u64),
 }
 
 pub fn project_query(ids: &[&str]) -> Result<String, Error> {
@@ -96,6 +100,43 @@ pub fn curse_projects(ids: &[u64], bytes: &[u8]) -> Result<HashMap<u64, Project>
         );
     }
     Ok(results)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurseFile {
+    id: u64,
+    mod_id: u64,
+    download_url: Option<String>,
+}
+
+pub fn file_query(ids: &[u64]) -> String {
+    serde_json::json!({"fileIds":ids}).to_string()
+}
+
+pub fn file_urls(expected: &[(u64, u64)], bytes: &[u8]) -> Result<HashMap<u64, String>, Error> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Vec<CurseFile>,
+    }
+    let response: Response = serde_json::from_slice(bytes)?;
+    let mut urls = HashMap::new();
+    for file in response.data {
+        if !expected.contains(&(file.id, file.mod_id)) || urls.contains_key(&file.id) {
+            return Err(Error::File(file.id));
+        }
+        let url = file
+            .download_url
+            .filter(|url| !url.is_empty())
+            .ok_or(Error::Restricted(file.id))?;
+        urls.insert(file.id, url);
+    }
+    for (id, _) in expected {
+        if !urls.contains_key(id) {
+            return Err(Error::File(*id));
+        }
+    }
+    Ok(urls)
 }
 
 #[cfg(test)]

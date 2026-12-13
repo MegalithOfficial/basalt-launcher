@@ -36,6 +36,49 @@ impl Session {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let mut seen = HashSet::new();
+        let unique: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let url = self.endpoints.curseforge_projects_url();
+        let batches: Vec<_> = unique
+            .chunks(50)
+            .map(|ids| Ok::<_, Error>((ids, basalt_content::curse_query(ids)?)))
+            .collect::<Result<_, _>>()?;
+        let results = self
+            .curse_batches(&url, official_key, batches, basalt_content::curse_projects)
+            .await?;
+        let projects: HashMap<_, _> = results.into_iter().flatten().collect();
+        Ok(ids.iter().map(|id| projects.get(id).cloned()).collect())
+    }
+
+    pub(super) async fn curseforge_files(
+        &self,
+        files: &[(u64, u64)],
+        official_key: Option<&str>,
+    ) -> Result<HashMap<u64, String>, Error> {
+        if files.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let url = self.endpoints.curseforge_files_url();
+        let batches = files
+            .chunks(200)
+            .map(|chunk| {
+                let ids: Vec<_> = chunk.iter().map(|(id, _)| *id).collect();
+                (chunk, basalt_content::file_query(&ids))
+            })
+            .collect();
+        let results = self
+            .curse_batches(&url, official_key, batches, basalt_content::file_urls)
+            .await?;
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    async fn curse_batches<I, T>(
+        &self,
+        url: &str,
+        official_key: Option<&str>,
+        batches: Vec<(&[I], String)>,
+        parse: fn(&[I], &[u8]) -> Result<T, basalt_content::Error>,
+    ) -> Result<Vec<T>, Error> {
         let key = if self.endpoints.official_curseforge() {
             Some(
                 official_key
@@ -45,34 +88,22 @@ impl Session {
         } else {
             None
         };
-        let mut seen = HashSet::new();
-        let unique: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
-        let url = self.endpoints.curseforge_projects_url();
-        let batches: Vec<_> = unique
-            .chunks(50)
-            .map(|ids| Ok::<_, Error>((ids, basalt_content::curse_query(ids)?)))
-            .collect::<Result<_, _>>()?;
         let net = self
             .network
             .get_or_try_init(|| async { basalt_network::Network::new() })
             .await?;
-        let results: Vec<_> = stream::iter(batches)
-            .map(|(ids, body)| {
-                let url = &url;
-                async move {
-                    let bytes = tokio::time::timeout(
-                        std::time::Duration::from_secs(45),
-                        net.query_json(url, &body, key),
-                    )
-                    .await
-                    .map_err(|_| Error::MetadataTimeout)??;
-                    Ok::<_, Error>(basalt_content::curse_projects(ids, &bytes)?)
-                }
+        stream::iter(batches)
+            .map(|(ids, body)| async move {
+                let bytes = tokio::time::timeout(
+                    std::time::Duration::from_secs(105),
+                    net.query_json(url, &body, key),
+                )
+                .await
+                .map_err(|_| Error::MetadataTimeout)??;
+                Ok(parse(ids, &bytes)?)
             })
             .buffered(basalt_network::MAX_CONCURRENT_REQUESTS)
             .try_collect()
-            .await?;
-        let projects: HashMap<_, _> = results.into_iter().flatten().collect();
-        Ok(ids.iter().map(|id| projects.get(id).cloned()).collect())
+            .await
     }
 }

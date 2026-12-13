@@ -605,6 +605,7 @@ version = "0.1.0"
 dependencies = [
  "basalt-content",
  "basalt-core",
+ "basalt-instances",
  "basalt-minecraft",
  "basalt-modpacks",
  "basalt-network",
@@ -651,6 +652,17 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "basalt-instances"
+version = "0.1.0"
+dependencies = [
+ "basalt-platform",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

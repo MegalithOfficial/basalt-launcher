@@ -464,3 +464,5 @@ async fn curseforge_splits_after_deduplication_and_matches_out_of_order_batches(
     assert_eq!(results[52].as_ref().unwrap().id, "51");
     assert!(results[1..50].iter().all(Option::is_none));
 }
+
+mod imports;

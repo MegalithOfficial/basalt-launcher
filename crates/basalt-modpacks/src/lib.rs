@@ -1,6 +1,8 @@
-//! Read-only packwiz inspection. Validate bytes before parsing child documents.
+//! Packwiz metadata validation, client file selection and integrity checks.
+mod plan;
+pub use plan::{ClientPlan, Origin, Payload, verify};
 use serde::{Deserialize, de::DeserializeOwned};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -16,12 +18,18 @@ pub enum Error {
     Algorithm(String),
     #[error("Invalid packwiz metafile")]
     Meta,
+    #[error("Conflicting CurseForge project for file {0}")]
+    Conflict(u64),
+    #[error("Cannot verify packwiz bytes: {0}")]
+    Read(#[from] std::io::Error),
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Pack {
     pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
     pub versions: BTreeMap<String, String>,
     pub index: File,
     pack_format: Option<String>,
@@ -115,6 +123,15 @@ fn path(value: &str) -> Result<(), Error> {
 
 // Resolve references relative to the index, with a leading slash anchored at the pack root.
 fn resolve(base: &str, raw: &str) -> Result<String, Error> {
+    if raw.is_empty()
+        || raw.ends_with('/')
+        || raw
+            .split('/')
+            .next_back()
+            .is_some_and(|last| matches!(last, "." | ".."))
+    {
+        return Err(Error::Path);
+    }
     let mut parts: Vec<_> = base.split('/').collect();
     parts.pop();
     let relative = if let Some(name) = raw.strip_prefix('/') {
@@ -139,30 +156,6 @@ fn resolve(base: &str, raw: &str) -> Result<String, Error> {
     let result = parts.join("/");
     path(&result)?;
     Ok(result)
-}
-
-fn fingerprint(bytes: &[u8]) -> u32 {
-    // CurseForge fingerprints use MurmurHash2 with seed 1 after whitespace removal.
-    const M: u32 = 0x5bd1_e995;
-    let data: Vec<_> = bytes
-        .iter()
-        .copied()
-        .filter(|b| !matches!(b, 9 | 10 | 13 | 32))
-        .collect();
-    let mut hash = 1 ^ data.len() as u32;
-    let (words, tail) = data.as_chunks::<4>();
-    for word in words {
-        let k = u32::from_le_bytes(*word).wrapping_mul(M);
-        hash = hash.wrapping_mul(M) ^ (k ^ (k >> 24)).wrapping_mul(M);
-    }
-    if !tail.is_empty() {
-        for (i, byte) in tail.iter().enumerate() {
-            hash ^= u32::from(*byte) << (8 * i);
-        }
-        hash = hash.wrapping_mul(M);
-    }
-    hash = (hash ^ (hash >> 13)).wrapping_mul(M);
-    hash ^ (hash >> 15)
 }
 
 impl Pack {
@@ -201,14 +194,10 @@ impl Pack {
     pub fn files(&self, bytes: &[u8]) -> Result<Vec<File>, Error> {
         self.index.verify(bytes)?;
         let mut index: Index = parse(bytes)?;
-        let mut paths = HashSet::new();
         for file in &mut index.files {
             file.file = resolve(&self.index.file, &file.file)?;
             if let Some(alias) = &mut file.alias {
                 *alias = resolve(&self.index.file, alias)?;
-            }
-            if !paths.insert(file.alias.as_ref().unwrap_or(&file.file).to_lowercase()) {
-                return Err(Error::Path);
             }
             file.hash_format
                 .get_or_insert_with(|| index.hash_format.clone());
@@ -219,42 +208,22 @@ impl Pack {
 
 impl File {
     fn verify(&self, bytes: &[u8]) -> Result<(), Error> {
-        use sha1::Digest as _;
-        use sha2::Digest as _;
-        let hash = match self
-            .hash_format
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "md5" => hex::encode(md5::Md5::digest(bytes)),
-            "murmur2" => fingerprint(bytes).to_string(),
-            "sha1" => hex::encode(sha1::Sha1::digest(bytes)),
-            "sha256" => hex::encode(sha2::Sha256::digest(bytes)),
-            "sha512" => hex::encode(sha2::Sha512::digest(bytes)),
-            other => return Err(Error::Algorithm(other.into())),
-        };
-        if !hash.eq_ignore_ascii_case(&self.hash) {
-            return Err(Error::Checksum(self.file.clone()));
-        }
-        Ok(())
+        plan::verify(
+            &self.file,
+            self.hash_format.as_deref().unwrap_or(""),
+            &self.hash,
+            std::io::Cursor::new(bytes),
+        )
     }
 
     pub fn metadata(&self, bytes: &[u8]) -> Result<Metafile, Error> {
         self.verify(bytes)?;
         let meta: Metafile = parse(bytes)?;
-        path(&meta.filename)?;
-        if meta.filename.contains('/')
-            || !matches!(
-                meta.side.as_deref(),
-                None | Some("client" | "server" | "both")
-            )
-            || (meta.download.url.is_none()
-                && !(meta.download.mode.as_deref() == Some("metadata:curseforge")
-                    && meta.update.curseforge.is_some()))
-        {
+        resolve(&self.file, &meta.filename)?;
+        if !matches!(
+            meta.side.as_deref(),
+            None | Some("client" | "server" | "both")
+        ) {
             return Err(Error::Meta);
         }
         Ok(meta)

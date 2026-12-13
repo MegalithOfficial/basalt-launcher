@@ -12,6 +12,7 @@ mod transfer;
 
 pub use assets::AssetProgress;
 pub use basalt_core::Endpoints;
+pub use basalt_instances::Instance;
 pub use catalog::Metadata;
 pub use logging::Record;
 pub use packwiz::PackPreview;
@@ -27,6 +28,8 @@ use std::{path::Path, rc::Rc};
 pub enum Error {
     #[error(transparent)]
     Pack(#[from] basalt_modpacks::Error),
+    #[error("Instance storage error: {0}")]
+    Instance(std::io::Error),
     #[error("Cannot read local packwiz file: {0}")]
     PackFile(std::io::Error),
     #[error("Set BASALT_CURSEFORGE_API_KEY for the official CurseForge service")]
@@ -35,7 +38,7 @@ pub enum Error {
     Endpoint(#[from] basalt_core::InvalidEndpoint),
     #[error(transparent)]
     Content(#[from] basalt_content::Error),
-    #[error("Download cancelled. Run the same command to resume.")]
+    #[error("Operation cancelled.")]
     Cancelled,
     #[error("Cannot access Minecraft asset files: {0}")]
     AssetFile(std::io::Error),
@@ -183,8 +186,9 @@ impl Session {
                 Some(urls)
             },
         )?;
-        let tasks = Tasks::load(storage.clone())?;
+        let mut tasks = Tasks::load(storage.clone())?;
         let logging = logging::Logs::start(storage.root(), level)?;
+        packwiz::recover(storage.root(), &mut tasks);
         for section in &invalid {
             tracing::warn!(
                 section,

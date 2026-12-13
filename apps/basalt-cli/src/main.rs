@@ -31,12 +31,24 @@ enum Command {
         modrinth: Option<String>,
         #[arg(long)]
         curseforge: Option<String>,
+        #[arg(long)]
+        modrinth_cdn: Option<String>,
+        #[arg(long)]
+        curseforge_cdn: Option<String>,
         /// Start with the built-in service URLs.
         #[arg(long)]
         reset: bool,
     },
     /// Inspect a local or remote pack.toml without installing it.
     Packwiz { source: String },
+    /// Import packwiz client files into a new development instance.
+    ImportPackwiz {
+        source: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List development instances.
+    Instances,
     /// Resolve CurseForge projects. Uses BASALT_CURSEFORGE_API_KEY only for the official API.
     Curseforge {
         #[arg(required = true)]
@@ -123,6 +135,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             resources,
             modrinth,
             curseforge,
+            modrinth_cdn,
+            curseforge_cdn,
             reset,
         }) => {
             let defaults = basalt_app::Endpoints::default();
@@ -139,6 +153,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (&mut urls.resources, resources),
                 (&mut urls.modrinth, modrinth),
                 (&mut urls.curseforge, curseforge),
+                (&mut urls.modrinth_cdn, modrinth_cdn),
+                (&mut urls.curseforge_cdn, curseforge_cdn),
             ] {
                 if let Some(value) = value {
                     *field = value.parse()?;
@@ -156,13 +172,44 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ("resources", urls.resources, defaults.resources),
                 ("modrinth", urls.modrinth, defaults.modrinth),
                 ("curseforge", urls.curseforge, defaults.curseforge),
+                ("modrinth-cdn", urls.modrinth_cdn, defaults.modrinth_cdn),
+                (
+                    "curseforge-cdn",
+                    urls.curseforge_cdn,
+                    defaults.curseforge_cdn,
+                ),
             ] {
                 writeln!(out, "{key}\t{current}\t{default}")?;
             }
             return Ok(());
         }
+        Some(Command::ImportPackwiz { source, name }) => {
+            let key = std::env::var("BASALT_CURSEFORGE_API_KEY").ok();
+            let instance = session
+                .import_packwiz(&source, name.as_deref(), key.as_deref(), async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+            writeln!(
+                out,
+                "{}\t{}\tImported pack files. Game installation pending.",
+                instance.id, instance.name
+            )?;
+            return Ok(());
+        }
+        Some(Command::Instances) => {
+            for instance in session.instances()? {
+                let status = instance
+                    .launch_version
+                    .as_deref()
+                    .unwrap_or("Game installation pending");
+                writeln!(out, "{}\t{}\t{}", instance.id, instance.name, status)?;
+            }
+            return Ok(());
+        }
         Some(Command::Packwiz { source }) => {
             let preview = session.inspect_packwiz(&source).await?;
+            let plan = preview.client_plan()?;
             writeln!(
                 out,
                 "{}\tMinecraft {}\t{} entries\t{} metafiles",
@@ -170,6 +217,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 preview.pack.versions["minecraft"],
                 preview.files.len(),
                 preview.metadata.len()
+            )?;
+            writeln!(
+                out,
+                "{} client files, {} disabled, {} server-only",
+                plan.files.len(),
+                plan.disabled,
+                plan.server_only
             )?;
             return Ok(());
         }

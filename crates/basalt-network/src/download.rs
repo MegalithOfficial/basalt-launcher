@@ -37,6 +37,42 @@ impl Artifact<'_> {
 }
 
 impl Network {
+    /// Packwiz does not declare a byte length. Retry from zero and leave
+    /// verification and publication to the owner of the staging directory.
+    pub async fn download_fresh(
+        &self,
+        url: &str,
+        file: &mut File,
+        limit: u64,
+    ) -> Result<(), Error> {
+        self.retry(async |delay| {
+            let _slot = self.permit().await;
+            let mut response = self.client_for(url).await?.get(url).send().await?;
+            if response.status() != StatusCode::OK {
+                *delay = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(retry_after);
+                return Err(Error::Status(response.status()));
+            }
+            if response.content_length().is_some_and(|n| n > limit) {
+                return Err(Error::FileTooLarge(limit));
+            }
+            reset(file).await?;
+            let mut remaining = limit;
+            while let Some(chunk) = response.chunk().await? {
+                remaining = remaining
+                    .checked_sub(chunk.len() as u64)
+                    .ok_or(Error::FileTooLarge(limit))?;
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn download(
         &self,
         spec: &Artifact<'_>,
@@ -232,5 +268,40 @@ mod tests {
         exercise(b"abcdef", &[]).await;
         exercise(b"BAD", &[(REST, true), (FULL, false)]).await;
         exercise(b"too-long", &[(FULL, false)]).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_download_bounds_both_chunked_and_declared_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+                REST,
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let net = Network::new().unwrap();
+        let mut file = File::from_std(tempfile::tempfile().unwrap());
+        for _ in 0..2 {
+            assert!(matches!(
+                net.download_fresh(&url, &mut file, 4).await,
+                Err(Error::FileTooLarge(4))
+            ));
+            file.flush().await.unwrap();
+            assert!(file.metadata().await.unwrap().len() <= 4);
+        }
+        assert!(matches!(
+            net.download_fresh(&url, &mut file, 4).await,
+            Err(Error::Status(StatusCode::PARTIAL_CONTENT))
+        ));
+        server.await.unwrap();
     }
 }

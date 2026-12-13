@@ -32,6 +32,8 @@ pub enum Error {
     Status(StatusCode),
     #[error("Metadata exceeds the 16 MiB limit")]
     TooLarge,
+    #[error("File exceeds the {0} byte download limit")]
+    FileTooLarge(u64),
     #[error("Network request failed: {0}")]
     Transport(#[source] reqwest::Error),
 }

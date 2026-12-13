@@ -14,6 +14,7 @@ publish = false
 basalt-app = { path = "crates/basalt-app" }
 basalt-content = { path = "crates/basalt-content" }
 basalt-core = { path = "crates/basalt-core" }
+basalt-instances = { path = "crates/basalt-instances" }
 basalt-minecraft = { path = "crates/basalt-minecraft" }
 basalt-modpacks = { path = "crates/basalt-modpacks" }
 basalt-network = { path = "crates/basalt-network" }

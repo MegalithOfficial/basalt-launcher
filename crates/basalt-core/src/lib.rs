@@ -5,6 +5,9 @@ pub use url::Url;
 
 const METADATA: &str = "https://piston-meta.mojang.com/";
 const CURSEFORGE: &str = "https://api.curseforge.com/v1/";
+const MODRINTH_CDN: &str = "https://cdn.modrinth.com/";
+const CURSEFORGE_CDN: &str = "https://mediafilez.forgecdn.net/";
+const CURSEFORGE_EDGE: &str = "https://edge.forgecdn.net/";
 const CLIENT: &str = "https://piston-data.mojang.com/";
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
@@ -17,11 +20,15 @@ pub struct Endpoints {
     pub resources: Url,
     pub modrinth: Url,
     pub curseforge: Url,
+    pub modrinth_cdn: Url,
+    pub curseforge_cdn: Url,
 }
 
 impl Default for Endpoints {
     fn default() -> Self {
         Self {
+            modrinth_cdn: Url::parse(MODRINTH_CDN).unwrap(),
+            curseforge_cdn: Url::parse(CURSEFORGE_CDN).unwrap(),
             manifest: Url::parse(MANIFEST).unwrap(),
             metadata: Url::parse(METADATA).unwrap(),
             client: Url::parse(CLIENT).unwrap(),
@@ -89,6 +96,8 @@ impl Endpoints {
             ("resources", &self.resources),
             ("modrinth", &self.modrinth),
             ("curseforge", &self.curseforge),
+            ("modrinth-cdn", &self.modrinth_cdn),
+            ("curseforge-cdn", &self.curseforge_cdn),
         ] {
             if !safe(url) {
                 return Err(InvalidEndpoint(key));
@@ -123,6 +132,47 @@ impl Endpoints {
 
     pub fn asset_url(&self, prefix: &str, hash: &str) -> String {
         append(&self.resources, &format!("{prefix}/{hash}")).into()
+    }
+
+    pub fn curseforge_files_url(&self) -> String {
+        append(&self.curseforge, "mods/files").into()
+    }
+
+    /// Keep signed query strings on artifact URLs without persisting them.
+    pub fn packwiz_download(
+        &self,
+        raw: &str,
+        allow_loopback: bool,
+    ) -> Result<Url, InvalidEndpoint> {
+        let url = Url::parse(raw).map_err(|_| InvalidEndpoint("packwiz download"))?;
+        if (url.scheme() != "https" && !(allow_loopback && local_http(&url)))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || (!allow_loopback
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+        {
+            return Err(InvalidEndpoint("packwiz download"));
+        }
+        // Signed requests are tied to their original authority.
+        if url.query().is_none() {
+            for (base, default, legacy) in [
+                (&self.modrinth_cdn, MODRINTH_CDN, MODRINTH_CDN),
+                (&self.curseforge_cdn, CURSEFORGE_CDN, CURSEFORGE_EDGE),
+            ] {
+                if base.as_str() != default
+                    && (url.as_str().starts_with(default) || url.as_str().starts_with(legacy))
+                {
+                    return Ok(append(base, url.path()));
+                }
+            }
+        }
+        Ok(url)
+    }
+
+    pub fn curseforge_fallback(&self, url: &Url) -> Option<Url> {
+        (url.as_str().starts_with(CURSEFORGE_EDGE) && url.query().is_none())
+            .then(|| append(&self.curseforge_cdn, url.path()))
     }
 
     pub fn curseforge_projects_url(&self) -> String {

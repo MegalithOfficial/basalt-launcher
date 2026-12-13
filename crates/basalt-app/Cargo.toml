@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 basalt-content.workspace = true
 basalt-core.workspace = true
+basalt-instances.workspace = true
 basalt-minecraft.workspace = true
 basalt-modpacks.workspace = true
 basalt-network.workspace = true
