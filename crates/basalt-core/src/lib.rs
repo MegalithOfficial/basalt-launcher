@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub use url::Url;
 
 const METADATA: &str = "https://piston-meta.mojang.com/";
+const CURSEFORGE_WEB: &str = "https://www.curseforge.com/";
 const CURSEFORGE: &str = "https://api.curseforge.com/v1/";
 const MODRINTH_CDN: &str = "https://cdn.modrinth.com/";
 const CURSEFORGE_CDN: &str = "https://mediafilez.forgecdn.net/";
@@ -20,6 +21,7 @@ pub struct Endpoints {
     pub resources: Url,
     pub modrinth: Url,
     pub curseforge: Url,
+    pub curseforge_web: Url,
     pub modrinth_cdn: Url,
     pub curseforge_cdn: Url,
 }
@@ -33,6 +35,7 @@ impl Default for Endpoints {
             metadata: Url::parse(METADATA).unwrap(),
             client: Url::parse(CLIENT).unwrap(),
             resources: Url::parse("https://resources.download.minecraft.net/").unwrap(),
+            curseforge_web: Url::parse(CURSEFORGE_WEB).unwrap(),
             curseforge: Url::parse(CURSEFORGE).unwrap(),
             modrinth: Url::parse("https://api.modrinth.com/v2/").unwrap(),
         }
@@ -96,6 +99,7 @@ impl Endpoints {
             ("resources", &self.resources),
             ("modrinth", &self.modrinth),
             ("curseforge", &self.curseforge),
+            ("curseforge-web", &self.curseforge_web),
             ("modrinth-cdn", &self.modrinth_cdn),
             ("curseforge-cdn", &self.curseforge_cdn),
         ] {
@@ -132,6 +136,36 @@ impl Endpoints {
 
     pub fn asset_url(&self, prefix: &str, hash: &str) -> String {
         append(&self.resources, &format!("{prefix}/{hash}")).into()
+    }
+
+    /// Project links come from the API, potentially through a mirror. Only
+    /// map official Minecraft project paths onto the configured web origin.
+    pub fn curseforge_page(&self, website: &str, file_id: u64) -> Result<Url, InvalidEndpoint> {
+        let invalid = InvalidEndpoint("CurseForge project page");
+        let url = Url::parse(website).map_err(|_| InvalidEndpoint("CurseForge project page"))?;
+        let parts: Vec<_> = url.path().trim_end_matches('/').split('/').collect();
+        if !safe(&url)
+            || url.scheme() != "https"
+            || url.port().is_some()
+            || !matches!(
+                url.host_str(),
+                Some("www.curseforge.com" | "curseforge.com")
+            )
+            || !matches!(parts.as_slice(), ["", "minecraft", _, _])
+            || !parts[2..].iter().all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+            || file_id == 0
+        {
+            return Err(invalid);
+        }
+        Ok(append(
+            &self.curseforge_web,
+            &format!("{}/download/{file_id}", url.path().trim_end_matches('/')),
+        ))
     }
 
     pub fn curseforge_files_url(&self) -> String {

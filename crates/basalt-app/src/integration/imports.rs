@@ -266,7 +266,9 @@ async fn curseforge_file_batches_enforce_membership_and_distribution_rules() {
         batches.sort();
         assert_eq!(batches,[1,200]);
     }).await.unwrap();
-    assert_eq!(files[&201], "https://example.org/201");
+    assert!(
+        matches!(&files[&201], basalt_content::CurseDownload::Direct(url) if url=="https://example.org/201")
+    );
     for data in [
         json!([]),
         json!([{"id":1,"modId":8,"downloadUrl":"https://example.org/bad"}]),
@@ -349,4 +351,145 @@ version = 'release'
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(installed.join("packwiz.json")).unwrap()).unwrap();
     assert_eq!(record["files"][0]["provider"]["project"], "id");
+}
+
+async fn restricted_api(server: &Server, page: &str) {
+    let (socket, request) = server.accept().await;
+    assert!(request.starts_with("POST /api/mods/files "));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let ids: serde_json::Value = serde_json::from_str(body).unwrap();
+    let files = ids["fileIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            json!({
+                "id":id,"modId":123,"downloadUrl":null,"fileLength":7,
+                "fileName": format!("mod-{id}.jar"),
+                "hashes":[{"algo":2,"value":"ignored"},{"algo":1,"value":digest("payload")}]
+            })
+        })
+        .collect::<Vec<_>>();
+    respond(socket, &json!({"data":files}).to_string()).await;
+    let (socket, request) = server.accept().await;
+    assert!(request.starts_with("POST /api/mods "));
+    assert!(request.ends_with(r#"{"modIds":[123]}"#));
+    let project = json!({"id":123,"name":"Example","links":{"websiteUrl":page}});
+    respond(socket, &json!({"data":[project]}).to_string()).await;
+}
+
+const PROJECT: &str = "https://www.curseforge.com/minecraft/mc-mods/example/";
+
+#[tokio::test]
+async fn restricted_pages_follow_pack_order_once_per_file_and_preserve_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    let server = Server::bind().await;
+    session
+        .save_endpoints(Endpoints {
+            curseforge: server.url("/api"),
+            ..Default::default()
+        })
+        .unwrap();
+    let first = curse_entry(&dir, "one.pw.toml", "");
+    let duplicate = first.replace("demo.jar", "alias.jar");
+    let path = dir.path().join("two.pw.toml");
+    let second = curse_entry(&dir, "two.pw.toml", "").replace("demo.jar", "second.jar");
+    let original = fs::read_to_string(&path).unwrap();
+    let changed = original.replace("file-id = 456", "file-id = 101");
+    fs::write(path, &changed).unwrap();
+    let second = second.replace(&digest(&original), &digest(&changed));
+    let source = write_pack(&dir, &format!("{first}{duplicate}{second}"));
+    let downloads = dir.path().join("Downloads");
+    fs::create_dir(&downloads).unwrap();
+    fs::write(downloads.join("mod-456.jar"), "payload").unwrap();
+    let mut opened = Vec::new();
+    let result = run(
+        session.import_packwiz_with_browser(&source, None, None, pending(), async |request| {
+            opened.push(request.page().to_owned());
+            let watch = DownloadWatch::start(downloads.clone(), &request.file.filename).unwrap();
+            assert_eq!(
+                request.file.sha1.as_deref(),
+                Some(digest("payload").as_str())
+            );
+            if request.file.file_id == 456 {
+                fs::write(downloads.join("mod-456 (1).jar"), "invalid").unwrap();
+                fs::write(downloads.join("mod-456 (2).jar"), "payload").unwrap();
+            } else {
+                fs::write(downloads.join("mod-101(1).jar"), "payload").unwrap();
+            }
+            Ok(watch)
+        }),
+        restricted_api(&server, PROJECT),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        opened,
+        [
+            format!("{PROJECT}download/456"),
+            format!("{PROJECT}download/101")
+        ]
+    );
+    let game = session
+        .root()
+        .join("instances")
+        .join(result.id)
+        .join("game/mods");
+    for name in ["demo.jar", "alias.jar", "second.jar"] {
+        assert_eq!(fs::read(game.join(name)).unwrap(), b"payload");
+    }
+    assert_eq!(fs::read_dir(&downloads).unwrap().count(), 4);
+    assert_eq!(
+        fs::read(downloads.join("mod-456 (1).jar")).unwrap(),
+        b"invalid"
+    );
+}
+
+#[tokio::test]
+async fn browser_cancellation_and_foreign_pages_never_start_an_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    let server = Server::bind().await;
+    session
+        .save_endpoints(Endpoints {
+            curseforge: server.url("/api"),
+            ..Default::default()
+        })
+        .unwrap();
+    let source = write_pack(&dir, &curse_entry(&dir, "demo.pw.toml", ""));
+    let error = run(
+        session.import_packwiz_with_browser(&source, None, None, pending(), async |_| {
+            panic!("foreign page must not open")
+        }),
+        restricted_api(
+            &server,
+            "https://www.curseforge.com.evil.example/minecraft/mc-mods/test",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::Endpoint(_)));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    let error = run(
+        session.import_packwiz_with_browser(
+            &source,
+            None,
+            None,
+            async { rx.await.unwrap() },
+            async |request| {
+                let watch =
+                    DownloadWatch::start(dir.path().to_owned(), &request.file.filename).unwrap();
+                tx.take().unwrap().send(()).unwrap();
+                Ok(watch)
+            },
+        ),
+        restricted_api(&server, PROJECT),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::Cancelled));
+    assert!(session.storage.pending().unwrap().is_empty());
+    assert!(!session.root().join("instances").exists());
 }

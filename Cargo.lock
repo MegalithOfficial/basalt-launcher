@@ -709,6 +709,7 @@ name = "basalt-platform"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "open",
  "tempfile",
 ]
 

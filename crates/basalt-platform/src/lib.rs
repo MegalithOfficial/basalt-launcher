@@ -7,6 +7,17 @@ use std::path::{Path, PathBuf};
 pub const APP_ID: &str = "com.megalithofficial.basalt-launcher.dev";
 pub const APP_NAME: &str = "Basalt Dev";
 
+pub fn downloads_dir() -> io::Result<PathBuf> {
+    dirs::download_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::other("Cannot locate the OS Downloads directory"))?
+        .canonicalize()
+}
+
+pub fn open_browser(page: &str) -> io::Result<()> {
+    open::that_detached(page)
+}
+
 /// Resolving a path must never create a profile or run recovery.
 pub fn data_dir() -> io::Result<PathBuf> {
     let base = dirs::data_dir()

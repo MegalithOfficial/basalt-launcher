@@ -9,6 +9,8 @@ pub struct Project {
     pub slug: String,
     pub description: String,
     pub downloads: u64,
+    #[serde(skip)]
+    pub website: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -21,8 +23,8 @@ pub enum Error {
     Unexpected,
     #[error("Missing, duplicate or mismatched CurseForge file {0}")]
     File(u64),
-    #[error("CurseForge file {0} is unavailable to third-party launchers")]
-    Restricted(u64),
+    #[error("Missing CurseForge project page for project {0}")]
+    MissingPage(u64),
 }
 
 pub fn project_query(ids: &[&str]) -> Result<String, Error> {
@@ -57,6 +59,7 @@ struct CurseResponse {
 
 #[derive(Deserialize)]
 struct CurseProject {
+    links: Option<Links>,
     id: u64,
     name: String,
     slug: Option<String>,
@@ -64,6 +67,12 @@ struct CurseProject {
     summary: String,
     #[serde(default, rename = "downloadCount")]
     downloads: f64,
+}
+
+#[derive(Deserialize)]
+struct Links {
+    #[serde(rename = "websiteUrl")]
+    website: Option<String>,
 }
 
 pub fn curse_query(ids: &[u64]) -> Result<String, Error> {
@@ -96,6 +105,7 @@ pub fn curse_projects(ids: &[u64], bytes: &[u8]) -> Result<HashMap<u64, Project>
                 slug: item.slug.unwrap_or_default(),
                 description: item.summary,
                 downloads: item.downloads as u64,
+                website: item.links.and_then(|links| links.website),
             },
         );
     }
@@ -108,13 +118,41 @@ struct CurseFile {
     id: u64,
     mod_id: u64,
     download_url: Option<String>,
+    file_name: Option<String>,
+    file_length: Option<u64>,
+    #[serde(default)]
+    hashes: Vec<FileHash>,
+}
+
+#[derive(Deserialize)]
+struct FileHash {
+    algo: u8,
+    value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManualFile {
+    pub project_id: u64,
+    pub file_id: u64,
+    pub filename: String,
+    pub size: Option<u64>,
+    pub sha1: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum CurseDownload {
+    Direct(String),
+    Browser(ManualFile),
 }
 
 pub fn file_query(ids: &[u64]) -> String {
     serde_json::json!({"fileIds":ids}).to_string()
 }
 
-pub fn file_urls(expected: &[(u64, u64)], bytes: &[u8]) -> Result<HashMap<u64, String>, Error> {
+pub fn file_downloads(
+    expected: &[(u64, u64)],
+    bytes: &[u8],
+) -> Result<HashMap<u64, CurseDownload>, Error> {
     #[derive(Deserialize)]
     struct Response {
         data: Vec<CurseFile>,
@@ -125,11 +163,39 @@ pub fn file_urls(expected: &[(u64, u64)], bytes: &[u8]) -> Result<HashMap<u64, S
         if !expected.contains(&(file.id, file.mod_id)) || urls.contains_key(&file.id) {
             return Err(Error::File(file.id));
         }
-        let url = file
-            .download_url
-            .filter(|url| !url.is_empty())
-            .ok_or(Error::Restricted(file.id))?;
-        urls.insert(file.id, url);
+        let download = match file.download_url.filter(|url| !url.trim().is_empty()) {
+            Some(url) => CurseDownload::Direct(url),
+            None => {
+                let filename = file
+                    .file_name
+                    .filter(|name| {
+                        !name.trim().is_empty()
+                            && !matches!(name.as_str(), "." | "..")
+                            && !name.contains(['/', '\\', ':'])
+                            && !name.contains(char::is_control)
+                    })
+                    .ok_or(Error::File(file.id))?;
+                let sha1 = file
+                    .hashes
+                    .into_iter()
+                    .find(|hash| hash.algo == 1)
+                    .map(|hash| hash.value);
+                if sha1
+                    .as_ref()
+                    .is_some_and(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(Error::File(file.id));
+                }
+                CurseDownload::Browser(ManualFile {
+                    project_id: file.mod_id,
+                    file_id: file.id,
+                    filename,
+                    size: file.file_length,
+                    sha1,
+                })
+            }
+        };
+        urls.insert(file.id, download);
     }
     for (id, _) in expected {
         if !urls.contains_key(id) {

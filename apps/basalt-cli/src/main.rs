@@ -1,7 +1,7 @@
 use basalt_app::{Memory, Session, Target, parse_level};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     process::ExitCode,
 };
 
@@ -32,6 +32,8 @@ enum Command {
         #[arg(long)]
         curseforge: Option<String>,
         #[arg(long)]
+        curseforge_web: Option<String>,
+        #[arg(long)]
         modrinth_cdn: Option<String>,
         #[arg(long)]
         curseforge_cdn: Option<String>,
@@ -46,6 +48,9 @@ enum Command {
         source: String,
         #[arg(long)]
         name: Option<String>,
+        /// Allow restricted CurseForge pages to open without the first interactive prompt.
+        #[arg(long)]
+        open_browser: bool,
     },
     /// List development instances.
     Instances,
@@ -102,6 +107,30 @@ enum Scope {
     Server,
 }
 
+async fn approve_downloads() -> Result<(), basalt_app::Error> {
+    use basalt_app::Error;
+    if !io::stdin().is_terminal() {
+        return Err(Error::Browser(io::Error::other(
+            "Use --open-browser to start manual downloads",
+        )));
+    }
+    eprintln!("Press Enter to open CurseForge pages one at a time, or Ctrl+C to cancel.");
+    // Keep Ctrl+C responsive even when the terminal has not sent a newline.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut input = String::new();
+        let _ = send.send(io::stdin().read_line(&mut input).map(|_| input));
+    });
+    match receive
+        .await
+        .map_err(|_| Error::Cancelled)?
+        .map_err(Error::Browser)?
+    {
+        input if input == "\n" || input == "\r\n" => Ok(()),
+        _ => Err(Error::Cancelled),
+    }
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let cli = Cli::parse();
@@ -135,6 +164,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             resources,
             modrinth,
             curseforge,
+            curseforge_web,
             modrinth_cdn,
             curseforge_cdn,
             reset,
@@ -153,6 +183,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (&mut urls.resources, resources),
                 (&mut urls.modrinth, modrinth),
                 (&mut urls.curseforge, curseforge),
+                (&mut urls.curseforge_web, curseforge_web),
                 (&mut urls.modrinth_cdn, modrinth_cdn),
                 (&mut urls.curseforge_cdn, curseforge_cdn),
             ] {
@@ -172,6 +203,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ("resources", urls.resources, defaults.resources),
                 ("modrinth", urls.modrinth, defaults.modrinth),
                 ("curseforge", urls.curseforge, defaults.curseforge),
+                (
+                    "curseforge-web",
+                    urls.curseforge_web,
+                    defaults.curseforge_web,
+                ),
                 ("modrinth-cdn", urls.modrinth_cdn, defaults.modrinth_cdn),
                 (
                     "curseforge-cdn",
@@ -183,12 +219,39 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Some(Command::ImportPackwiz { source, name }) => {
+        Some(Command::ImportPackwiz {
+            source,
+            name,
+            open_browser,
+        }) => {
+            let mut approved = open_browser;
             let key = std::env::var("BASALT_CURSEFORGE_API_KEY").ok();
             let instance = session
-                .import_packwiz(&source, name.as_deref(), key.as_deref(), async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
+                .import_packwiz_with_browser(
+                    &source,
+                    name.as_deref(),
+                    key.as_deref(),
+                    async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    },
+                    async |download| {
+                        eprintln!(
+                            "Manual download required for {}\n{}",
+                            download.file.filename,
+                            download.page()
+                        );
+                        if !approved {
+                            approve_downloads().await?;
+                            approved = true;
+                        }
+                        let watch = download.open().await?;
+                        eprintln!(
+                            "Watching Downloads for {}. Press Ctrl+C to cancel.",
+                            download.file.filename
+                        );
+                        Ok(watch)
+                    },
+                )
                 .await?;
             writeln!(
                 out,

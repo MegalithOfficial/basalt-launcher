@@ -20,7 +20,7 @@ pub struct PackPreview {
 }
 
 enum Source {
-    Local(PathBuf),
+    Local(PathBuf, Option<basalt_content::ManualFile>),
     Remote(Url),
 }
 
@@ -31,6 +31,7 @@ impl Source {
         } else {
             Ok(Self::Local(
                 fs::canonicalize(raw).await.map_err(Error::PackFile)?,
+                None,
             ))
         }
     }
@@ -38,8 +39,9 @@ impl Source {
     // Child paths have already passed packwiz component validation.
     fn child(&self, name: &str) -> Result<Self, Error> {
         match self {
-            Self::Local(path) => Ok(Self::Local(
+            Self::Local(path, _) => Ok(Self::Local(
                 path.parent().ok_or(PackError::Path)?.join(name),
+                None,
             )),
             Self::Remote(url) => {
                 let mut child = url.clone();
@@ -56,7 +58,7 @@ impl Source {
     async fn read(&self, session: &Session) -> Result<Vec<u8>, Error> {
         match self {
             Self::Remote(url) => session.fetch(url.as_str(), 105).await,
-            Self::Local(path) => {
+            Self::Local(path, _) => {
                 let file = local_file(path).await?;
                 let mut bytes = Vec::new();
                 file.take(MAX_METADATA_BYTES as u64 + 1)
@@ -150,7 +152,7 @@ impl PackPreview {
             })
         }).collect::<Vec<_>>();
         let identity = match source {
-            Source::Local(path) => path.to_string_lossy(),
+            Source::Local(path, _) => path.to_string_lossy(),
             Source::Remote(url) => url.as_str().into(),
         };
         json!({"source":identity,"revision":self.pack.index.hash,"name":self.pack.name,
@@ -173,6 +175,20 @@ impl Session {
         key: Option<&str>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Instance, Error> {
+        self.import_packwiz_with_browser(raw, name, key, cancel, async |request| {
+            Err(Error::BrowserRequired(request.file.filename.clone()))
+        })
+        .await
+    }
+
+    pub async fn import_packwiz_with_browser(
+        &mut self,
+        raw: &str,
+        name: Option<&str>,
+        key: Option<&str>,
+        cancel: impl Future<Output = ()>,
+        open: impl AsyncFnMut(&crate::BrowserDownload) -> Result<crate::DownloadWatch, Error>,
+    ) -> Result<Instance, Error> {
         let root = self.root().to_owned();
         recover(&root, &mut self.tasks);
         tokio::pin!(cancel);
@@ -192,27 +208,34 @@ impl Session {
             .iter()
             .map(|(&id, &project)| (id, project))
             .collect();
-        let urls = tokio::select! {
+        let downloads = tokio::select! {
             biased;
             _ = &mut cancel => return Err(Error::Cancelled),
             result = self.curseforge_files(&required, key) => result?,
         };
-        let inputs = plan
-            .files
-            .iter()
-            .map(|file| {
-                Ok::<_, Error>(match file.origin {
-                    Origin::Bundled(path) => source.child(path)?,
-                    Origin::Url(raw) => {
-                        Source::Remote(self.endpoints.packwiz_download(raw, allow_local)?)
+        enum Input<'a> {
+            Ready(Source),
+            Browser(&'a basalt_content::ManualFile),
+        }
+        let mut inputs = Vec::with_capacity(plan.files.len());
+        for file in &plan.files {
+            let input = match file.origin {
+                Origin::Bundled(path) => Input::Ready(source.child(path)?),
+                Origin::Url(raw) => Input::Ready(Source::Remote(
+                    self.endpoints.packwiz_download(raw, allow_local)?,
+                )),
+                Origin::CurseForge(id) => match &downloads[&id] {
+                    basalt_content::CurseDownload::Direct(url) => {
+                        Input::Ready(Source::Remote(self.endpoints.packwiz_download(
+                            url,
+                            basalt_core::local_http(&self.endpoints.curseforge),
+                        )?))
                     }
-                    Origin::CurseForge(id) => Source::Remote(self.endpoints.packwiz_download(
-                        &urls[&id],
-                        basalt_core::local_http(&self.endpoints.curseforge),
-                    )?),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                    basalt_content::CurseDownload::Browser(file) => Input::Browser(file),
+                },
+            };
+            inputs.push(input);
+        }
         let import = Import::plan(
             &root,
             name.filter(|s| !s.trim().is_empty())
@@ -220,6 +243,17 @@ impl Session {
             preview.pack.versions.clone(),
         )
         .map_err(Error::Instance)?;
+        let manual = tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(Error::Cancelled),
+            result = self.collect_browser_files(&plan, &downloads, key, open) => result?,
+        };
+        let inputs = inputs.into_iter().map(|input| match input {
+            Input::Ready(source) => source,
+            Input::Browser(file) => {
+                Source::Local(manual[&file.file_id].clone(), Some(file.clone()))
+            }
+        });
         let task = self
             .tasks
             .start(&import.instance.id, IMPORT, inputs.len() as u64)?;
@@ -238,7 +272,7 @@ impl Session {
             let game = import
                 .prepare(&preview.record(&source, &plan))
                 .map_err(Error::Instance)?;
-            let mut queue = inputs.into_iter().zip(&plan.files);
+            let mut queue = inputs.zip(&plan.files);
             let mut workers = futures_util::stream::FuturesUnordered::new();
             let mut count = 0;
             let outcome = loop {
@@ -311,6 +345,10 @@ async fn stage(
         .open(&path)
         .await
         .map_err(Error::Instance)?;
+    let manual = match &source {
+        Source::Local(_, manual) => manual.clone(),
+        _ => None,
+    };
     let result = tokio::select! {
         biased;
         _ = cancel => Err(Error::Cancelled),
@@ -325,6 +363,9 @@ async fn stage(
     tokio::task::spawn_blocking(move || {
         use std::io::Seek;
         file.rewind().map_err(Error::Instance)?;
+        if let Some(expected) = manual {
+            crate::browser::verify(&expected, &mut file)?;
+        }
         basalt_modpacks::verify(&name, &algorithm, &hash, &mut file)?;
         file.sync_all().map_err(Error::Instance)
     })
@@ -339,7 +380,7 @@ async fn copy_payload(
     file: &mut fs::File,
 ) -> Result<(), Error> {
     match source {
-        Source::Local(path) => {
+        Source::Local(path, _) => {
             let mut input = local_file(&path).await?.take(MAX_FILE_BYTES + 1);
             let size = tokio::io::copy(&mut input, file)
                 .await

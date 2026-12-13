@@ -54,7 +54,7 @@ impl Session {
         &self,
         files: &[(u64, u64)],
         official_key: Option<&str>,
-    ) -> Result<HashMap<u64, String>, Error> {
+    ) -> Result<HashMap<u64, basalt_content::CurseDownload>, Error> {
         if files.is_empty() {
             return Ok(HashMap::new());
         }
@@ -67,7 +67,7 @@ impl Session {
             })
             .collect();
         let results = self
-            .curse_batches(&url, official_key, batches, basalt_content::file_urls)
+            .curse_batches(&url, official_key, batches, basalt_content::file_downloads)
             .await?;
         Ok(results.into_iter().flatten().collect())
     }
