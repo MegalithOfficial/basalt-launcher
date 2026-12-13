@@ -1,22 +1,44 @@
 //! Shared application operations for the native desktop and CLI.
 
+mod assets;
+mod bulk;
 mod catalog;
 mod client;
-pub use catalog::Metadata;
+#[cfg(test)]
+mod integration;
 mod logging;
+mod packwiz;
+mod transfer;
+
+pub use assets::AssetProgress;
+pub use basalt_core::Endpoints;
+pub use catalog::Metadata;
 pub use logging::Record;
+pub use packwiz::PackPreview;
+pub use tracing::Level;
 
 use basalt_platform::Profile;
 use basalt_storage::Storage;
 use basalt_tasks::Tasks;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, rc::Rc};
-pub use tracing::Level;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Client download cancelled. Run the same command to resume.")]
+    #[error(transparent)]
+    Pack(#[from] basalt_modpacks::Error),
+    #[error("Cannot read local packwiz file: {0}")]
+    PackFile(std::io::Error),
+    #[error("Set BASALT_CURSEFORGE_API_KEY for the official CurseForge service")]
+    MissingKey,
+    #[error(transparent)]
+    Endpoint(#[from] basalt_core::InvalidEndpoint),
+    #[error(transparent)]
+    Content(#[from] basalt_content::Error),
+    #[error("Download cancelled. Run the same command to resume.")]
     Cancelled,
+    #[error("Cannot access Minecraft asset files: {0}")]
+    AssetFile(std::io::Error),
     #[error("Cannot access Minecraft client files: {0}")]
     ClientFile(std::io::Error),
     #[error("Metadata request timed out")]
@@ -101,6 +123,7 @@ pub fn parse_level(input: &str) -> Result<Level, Error> {
 }
 
 pub struct Session {
+    endpoints: Endpoints,
     network: tokio::sync::OnceCell<basalt_network::Network>,
     logging: logging::Logs,
     tasks: Tasks,
@@ -149,6 +172,17 @@ impl Session {
         let level = read(&storage, &mut invalid, "log_level", Level::INFO, |value| {
             parse_level(&serde_json::from_str::<String>(value).ok()?).ok()
         })?;
+        let endpoints = read(
+            &storage,
+            &mut invalid,
+            "endpoints",
+            Endpoints::default(),
+            |value| {
+                let urls = serde_json::from_str::<Endpoints>(value).ok()?;
+                urls.validate().ok()?;
+                Some(urls)
+            },
+        )?;
         let tasks = Tasks::load(storage.clone())?;
         let logging = logging::Logs::start(storage.root(), level)?;
         for section in &invalid {
@@ -162,6 +196,7 @@ impl Session {
             "Opened development profile"
         );
         Ok(Self {
+            endpoints,
             network: tokio::sync::OnceCell::new(),
             logging,
             tasks,
@@ -208,6 +243,17 @@ impl Session {
         let json = serde_json::to_string(&value).map_err(|e| Error::Settings(key, e))?;
         self.storage.save_preference(key, &json)?;
         self.invalid.retain(|name| *name != key);
+        Ok(())
+    }
+
+    pub fn endpoints(&self) -> &Endpoints {
+        &self.endpoints
+    }
+
+    pub fn save_endpoints(&mut self, urls: Endpoints) -> Result<(), Error> {
+        urls.validate()?;
+        self.persist("endpoints", &urls)?;
+        self.endpoints = urls;
         Ok(())
     }
 

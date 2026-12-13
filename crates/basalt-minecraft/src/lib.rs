@@ -1,12 +1,13 @@
 //! Mojang metadata validation. No network, database or window dependencies.
 
+mod assets;
+pub use assets::{AssetIndex, AssetObject, AssetPlan};
+
+use basalt_core::Endpoints;
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use url::Url;
-
-pub const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -16,10 +17,14 @@ pub enum Error {
     Manifest,
     #[error("Unknown Minecraft version: {0}")]
     Unknown(String),
-    #[error("Version metadata does not match its SHA-1 checksum")]
+    #[error("Minecraft metadata does not match its SHA-1 checksum")]
     Checksum,
     #[error("Invalid metadata for the selected Minecraft version")]
     Version,
+    #[error("Missing or invalid Minecraft asset index reference")]
+    AssetReference,
+    #[error("Invalid Minecraft asset index")]
+    Assets,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,11 +51,16 @@ pub struct Entry {
     sha1: String,
 }
 
+fn valid_sha1(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Manifest {
-    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        let manifest: Self = serde_json::from_slice(bytes)?;
+    pub fn parse(bytes: &[u8], endpoints: &Endpoints) -> Result<Self, Error> {
+        let mut manifest: Self = serde_json::from_slice(bytes)?;
         let mut ids = HashSet::new();
-        for v in &manifest.versions {
+        for v in &mut manifest.versions {
+            v.url = endpoints.metadata_url(&v.url).ok_or(Error::Manifest)?;
             if v.id.trim().is_empty()
                 || v.id.contains(char::is_control)
                 || !matches!(
@@ -60,19 +70,7 @@ impl Manifest {
                 || OffsetDateTime::parse(&v.time, &Rfc3339).is_err()
                 || OffsetDateTime::parse(&v.release_time, &Rfc3339).is_err()
                 || !ids.insert(&v.id)
-                || v.sha1.len() != 40
-                || !v.sha1.bytes().all(|b| b.is_ascii_hexdigit())
-                || !Url::parse(&v.url).is_ok_and(|url| {
-                    url.scheme() == "https"
-                        && matches!(
-                            url.host_str(),
-                            Some("piston-meta.mojang.com" | "launchermeta.mojang.com")
-                        )
-                        && url.path() != "/"
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.port().is_none()
-                })
+                || !valid_sha1(&v.sha1)
             {
                 return Err(Error::Manifest);
             }
@@ -109,6 +107,7 @@ pub struct Version {
     pub main_class: String,
     java_version: Option<Java>,
     downloads: Option<Downloads>,
+    asset_index: Option<AssetIndex>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,23 +135,6 @@ impl Version {
             .as_ref()
             .and_then(|d| d.client.as_ref())
             .ok_or(Error::Version)?;
-        if client.size == 0
-            || client.sha1.len() != 40
-            || !client.sha1.bytes().all(|b| b.is_ascii_hexdigit())
-            || !Url::parse(&client.url).is_ok_and(|url| {
-                url.scheme() == "https"
-                    && matches!(
-                        url.host_str(),
-                        Some("piston-data.mojang.com" | "launcher.mojang.com")
-                    )
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.port().is_none()
-                    && url.path() != "/"
-            })
-        {
-            return Err(Error::Version);
-        }
         Ok(client)
     }
 
@@ -168,14 +150,20 @@ impl Entry {
         &self.url
     }
 
-    pub fn verify(&self, bytes: &[u8]) -> Result<Version, Error> {
+    pub fn verify(&self, bytes: &[u8], endpoints: &Endpoints) -> Result<Version, Error> {
         if !format!("{:x}", Sha1::digest(bytes)).eq_ignore_ascii_case(&self.sha1) {
             return Err(Error::Checksum);
         }
         let mut version: Version = serde_json::from_slice(bytes)?;
         if let Some(client) = version.downloads.as_mut().and_then(|d| d.client.as_mut()) {
             client.sha1.make_ascii_lowercase();
-            version.client()?;
+            if client.size == 0 || !valid_sha1(&client.sha1) {
+                return Err(Error::Version);
+            }
+            client.url = endpoints.client_url(&client.url).ok_or(Error::Version)?;
+        }
+        if let Some(index) = &mut version.asset_index {
+            index.validate(endpoints)?;
         }
         if version.id != self.id
             || version.main_class.trim().is_empty()
@@ -203,7 +191,8 @@ mod tests {
 
     #[test]
     fn preserves_order_and_filters_releases() {
-        let list = Manifest::parse(fixture().to_string().as_bytes()).unwrap();
+        let list =
+            Manifest::parse(fixture().to_string().as_bytes(), &Endpoints::default()).unwrap();
         assert_eq!(
             list.list(true).map(|v| v.id.as_str()).collect::<Vec<_>>(),
             ["v2", "v1", "v0"]
@@ -226,19 +215,32 @@ mod tests {
         ] {
             let mut data = fixture();
             data["versions"][0][key] = json!(value);
-            assert!(Manifest::parse(data.to_string().as_bytes()).is_err());
+            assert!(Manifest::parse(data.to_string().as_bytes(), &Endpoints::default()).is_err());
         }
     }
 
     #[test]
     fn checks_identity_even_with_a_valid_digest() {
-        let list = Manifest::parse(fixture().to_string().as_bytes()).unwrap();
+        let list =
+            Manifest::parse(fixture().to_string().as_bytes(), &Endpoints::default()).unwrap();
         let mut entry = list.versions.into_iter().next().unwrap();
         let data = br#"{"id":"v2","mainClass":"Main"}"#;
-        assert!(matches!(entry.verify(data), Err(Error::Checksum)));
+        assert!(matches!(
+            entry.verify(data, &Endpoints::default()),
+            Err(Error::Checksum)
+        ));
         entry.sha1 = format!("{:X}", Sha1::digest(data));
-        assert_eq!(entry.verify(data).unwrap().java_major(), 8);
+        assert_eq!(
+            entry
+                .verify(data, &Endpoints::default())
+                .unwrap()
+                .java_major(),
+            8
+        );
         entry.id = "other".into();
-        assert!(matches!(entry.verify(data), Err(Error::Version)));
+        assert!(matches!(
+            entry.verify(data, &Endpoints::default()),
+            Err(Error::Version)
+        ));
     }
 }

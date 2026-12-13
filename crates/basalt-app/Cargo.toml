@@ -6,12 +6,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+basalt-content.workspace = true
+basalt-core.workspace = true
 basalt-minecraft.workspace = true
+basalt-modpacks.workspace = true
 basalt-network.workspace = true
 basalt-platform.workspace = true
 basalt-storage.workspace = true
 basalt-tasks.workspace = true
 
+futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror.workspace = true

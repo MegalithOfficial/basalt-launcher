@@ -15,10 +15,13 @@ use tokio::{
 };
 
 pub const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CONCURRENT_REQUESTS: usize = 8;
 const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Invalid API key header")]
+    ApiKey,
     #[error("Download file error: {0}")]
     File(#[from] std::io::Error),
     #[error("Downloaded content does not match the expected size or SHA-1")]
@@ -41,31 +44,47 @@ impl From<reqwest::Error> for Error {
 
 pub struct Network {
     client: Client,
+    local: tokio::sync::OnceCell<Client>,
     slots: Semaphore,
     starts: Mutex<VecDeque<Instant>>,
 }
 
 impl Network {
     pub fn new() -> Result<Self, Error> {
-        let client = Client::builder()
+        Ok(Self::with_client(Self::build_client(false)?))
+    }
+
+    fn build_client(local: bool) -> Result<Client, Error> {
+        let builder = Client::builder()
             .user_agent(concat!(
                 "MegalithOfficial/basalt-launcher/",
                 env!("CARGO_PKG_VERSION"),
                 " (github.com/MegalithOfficial/basalt-launcher)"
             ))
-            .https_only(true)
+            .https_only(!local)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(45))
             .read_timeout(Duration::from_secs(45))
-            .retry(reqwest::retry::never())
-            .build()?;
-        Ok(Self::with_client(client))
+            .retry(reqwest::retry::never());
+        Ok(if local { builder.no_proxy() } else { builder }.build()?)
+    }
+
+    async fn client_for(&self, raw: &str) -> Result<&Client, Error> {
+        let client = if reqwest::Url::parse(raw).is_ok_and(|url| basalt_core::local_http(&url)) {
+            self.local
+                .get_or_try_init(|| async { Self::build_client(true) })
+                .await?
+        } else {
+            &self.client
+        };
+        Ok(client)
     }
 
     fn with_client(client: Client) -> Self {
         Self {
             client,
-            slots: Semaphore::new(8),
+            local: tokio::sync::OnceCell::new(),
+            slots: Semaphore::new(MAX_CONCURRENT_REQUESTS),
             starts: Mutex::new(VecDeque::new()),
         }
     }
@@ -91,7 +110,8 @@ impl Network {
     }
 
     pub async fn get(&self, url: &str) -> Result<Vec<u8>, Error> {
-        self.retry(async |delay| self.once(url, delay).await).await
+        self.retry(async |delay| self.once(url, None, delay).await)
+            .await
     }
 
     async fn retry<T>(
@@ -121,18 +141,51 @@ impl Network {
     }
 
     async fn permit(&self) -> tokio::sync::SemaphorePermit<'_> {
-        let slot = self
-            .slots
+        self.slots
             .acquire()
             .await
-            .expect("private semaphore never closed");
-        self.wait_for_budget().await;
-        slot
+            .expect("private semaphore never closed")
     }
 
-    async fn once(&self, url: &str, delay: &mut Option<Duration>) -> Result<Vec<u8>, Error> {
+    /// Only for idempotent read queries. Never retry arbitrary mutations.
+    pub async fn query_json(
+        &self,
+        url: &str,
+        body: &str,
+        key: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        self.retry(async |delay| self.once(url, Some((body, key)), delay).await)
+            .await
+    }
+
+    async fn once(
+        &self,
+        url: &str,
+        query: Option<(&str, Option<&str>)>,
+        delay: &mut Option<Duration>,
+    ) -> Result<Vec<u8>, Error> {
         let _slot = self.permit().await;
-        let mut response = self.client.get(url).send().await?;
+        // Bulk CDN downloads share the connection cap but not the metadata quota.
+        self.wait_for_budget().await;
+        let client = self.client_for(url).await?;
+        let request = match query {
+            Some((body, key)) => {
+                let request = client
+                    .post(url)
+                    .header("content-type", "application/json")
+                    .body(body.to_owned());
+                if let Some(key) = key {
+                    let mut header =
+                        reqwest::header::HeaderValue::from_str(key).map_err(|_| Error::ApiKey)?;
+                    header.set_sensitive(true);
+                    request.header("x-api-key", header)
+                } else {
+                    request
+                }
+            }
+            None => client.get(url),
+        };
+        let mut response = request.send().await?;
         if response.status() != StatusCode::OK {
             *delay = response
                 .headers()
@@ -188,8 +241,7 @@ mod tests {
                 stream.write_all(reply.as_bytes()).await.unwrap();
             }
         });
-        let client = Client::builder().no_proxy().build().unwrap();
-        (Network::with_client(client), url)
+        (Network::new().unwrap(), url)
     }
 
     #[tokio::test]

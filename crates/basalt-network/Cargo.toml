@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+basalt-core.workspace = true
+
 httpdate = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 sha1 = "0.10"

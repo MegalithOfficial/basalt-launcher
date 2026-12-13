@@ -17,6 +17,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show or update service URLs. Omitted options keep their saved values.
+    Urls {
+        #[arg(long)]
+        manifest: Option<String>,
+        #[arg(long)]
+        metadata: Option<String>,
+        #[arg(long)]
+        client: Option<String>,
+        #[arg(long)]
+        resources: Option<String>,
+        #[arg(long)]
+        modrinth: Option<String>,
+        #[arg(long)]
+        curseforge: Option<String>,
+        /// Start with the built-in service URLs.
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Inspect a local or remote pack.toml without installing it.
+    Packwiz { source: String },
+    /// Resolve CurseForge projects. Uses BASALT_CURSEFORGE_API_KEY only for the official API.
+    Curseforge {
+        #[arg(required = true)]
+        ids: Vec<u64>,
+    },
+    /// Resolve Modrinth projects by ID in batches.
+    Projects {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
     /// List Minecraft releases, newest first.
     Versions {
         /// Include snapshots and historical builds.
@@ -27,10 +57,19 @@ enum Command {
     },
     /// Verify Minecraft version metadata and show the required Java major.
     Version {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Verify the asset index and summarize unique files without downloading them.
+    Assets {
         id: String,
         #[arg(long)]
         offline: bool,
     },
+    /// Download verified asset objects into the shared development cache.
+    FetchAssets { id: String },
     /// Download and verify a Minecraft client JAR without starting it.
     FetchClient { id: String },
     /// Show the saved development settings.
@@ -60,6 +99,127 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut session = Session::open()?;
     match cli.command {
+        Some(Command::Assets { id, offline }) => {
+            let result = session.assets(&id, offline).await?;
+            for warning in result.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            let plan = result.value;
+            let names: usize = plan.objects.iter().map(|object| object.names.len()).sum();
+            writeln!(
+                out,
+                "Index {}\t{} names\t{} unique files\t{} bytes",
+                plan.id,
+                names,
+                plan.objects.len(),
+                plan.total_bytes
+            )?;
+            return Ok(());
+        }
+        Some(Command::Urls {
+            manifest,
+            metadata,
+            client,
+            resources,
+            modrinth,
+            curseforge,
+            reset,
+        }) => {
+            let defaults = basalt_app::Endpoints::default();
+            let mut urls = if reset {
+                defaults.clone()
+            } else {
+                session.endpoints().clone()
+            };
+            let mut save = reset;
+            for (field, value) in [
+                (&mut urls.manifest, manifest),
+                (&mut urls.metadata, metadata),
+                (&mut urls.client, client),
+                (&mut urls.resources, resources),
+                (&mut urls.modrinth, modrinth),
+                (&mut urls.curseforge, curseforge),
+            ] {
+                if let Some(value) = value {
+                    *field = value.parse()?;
+                    save = true;
+                }
+            }
+            if save {
+                session.save_endpoints(urls.clone())?;
+            }
+            writeln!(out, "Service\tCurrent\tDefault")?;
+            for (key, current, default) in [
+                ("manifest", urls.manifest, defaults.manifest),
+                ("metadata", urls.metadata, defaults.metadata),
+                ("client", urls.client, defaults.client),
+                ("resources", urls.resources, defaults.resources),
+                ("modrinth", urls.modrinth, defaults.modrinth),
+                ("curseforge", urls.curseforge, defaults.curseforge),
+            ] {
+                writeln!(out, "{key}\t{current}\t{default}")?;
+            }
+            return Ok(());
+        }
+        Some(Command::Packwiz { source }) => {
+            let preview = session.inspect_packwiz(&source).await?;
+            writeln!(
+                out,
+                "{}\tMinecraft {}\t{} entries\t{} metafiles",
+                preview.pack.name,
+                preview.pack.versions["minecraft"],
+                preview.files.len(),
+                preview.metadata.len()
+            )?;
+            return Ok(());
+        }
+        Some(Command::Curseforge { ids }) => {
+            let key = std::env::var("BASALT_CURSEFORGE_API_KEY").ok();
+            let results = session.curseforge_projects(&ids, key.as_deref()).await?;
+            for (id, result) in ids.iter().zip(results) {
+                match result {
+                    Some(project) => writeln!(out, "{id}\t{}\t{}", project.slug, project.title)?,
+                    None => writeln!(out, "{id}\tmissing")?,
+                }
+            }
+            return Ok(());
+        }
+        Some(Command::Projects { ids }) => {
+            let keys: Vec<_> = ids.iter().map(String::as_str).collect();
+            let results = session.modrinth_projects(&keys).await?;
+            for (id, result) in ids.iter().zip(results) {
+                match result {
+                    Some(project) => writeln!(out, "{id}\t{}\t{}", project.slug, project.title)?,
+                    None => writeln!(out, "{id}\tmissing")?,
+                }
+            }
+            return Ok(());
+        }
+        Some(Command::FetchAssets { id }) => {
+            let result = session
+                .fetch_assets(
+                    &id,
+                    async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    },
+                    |p| {
+                        if p.verified % 100 == 0 {
+                            eprintln!("Verified {}/{} files", p.verified, p.total);
+                        }
+                    },
+                )
+                .await?;
+            for warning in result.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            let p = result.value;
+            writeln!(
+                out,
+                "{} verified files, {} reused, {} bytes",
+                p.verified, p.reused, p.verified_bytes
+            )?;
+            return Ok(());
+        }
         Some(Command::FetchClient { id }) => {
             let result = session
                 .fetch_client(&id, async {
@@ -82,13 +242,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Some(Command::Version { id, offline }) => {
-            let result = session.version(&id, offline).await?;
+        Some(Command::Version { ids, offline }) => {
+            let keys: Vec<_> = ids.iter().map(String::as_str).collect();
+            let result = session.version_details(&keys, offline).await?;
             for warning in result.warnings {
                 eprintln!("Warning: {warning}");
             }
-            let v = result.value;
-            writeln!(out, "{}\tJava {}\t{}", v.id, v.java_major(), v.main_class)?;
+            for v in result.value {
+                writeln!(out, "{}\tJava {}\t{}", v.id, v.java_major(), v.main_class)?;
+            }
             return Ok(());
         }
         Some(Command::Memory {

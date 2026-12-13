@@ -71,7 +71,7 @@ impl Network {
             offset = 0;
         }
         let slot = self.permit().await;
-        let mut request = self.client.get(spec.url);
+        let mut request = self.client_for(spec.url).await?.get(spec.url);
         if offset != 0 {
             request = request.header(RANGE, format!("bytes={offset}-"));
         }
@@ -194,6 +194,10 @@ mod tests {
         .unwrap()
         .unwrap();
         server.await.unwrap();
+        assert!(
+            net.starts.lock().await.is_empty(),
+            "file transfers consumed the metadata quota"
+        );
         assert_eq!(progress.last(), Some(&6));
         assert_eq!(progress.iter().filter(|&&n| n == 6).count(), 1);
         assert!(spec.matches(&mut file).await.unwrap());

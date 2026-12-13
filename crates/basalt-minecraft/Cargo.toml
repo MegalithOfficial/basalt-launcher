@@ -6,9 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+basalt-core.workspace = true
+
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 thiserror.workspace = true
 time = { version = "0.3", features = ["parsing"] }
-url = "2"

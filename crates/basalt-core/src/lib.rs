@@ -1,0 +1,172 @@
+//! Service addresses shared by the application and provider crates.
+
+use serde::{Deserialize, Serialize};
+pub use url::Url;
+
+const METADATA: &str = "https://piston-meta.mojang.com/";
+const CURSEFORGE: &str = "https://api.curseforge.com/v1/";
+const CLIENT: &str = "https://piston-data.mojang.com/";
+const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Endpoints {
+    pub manifest: Url,
+    pub metadata: Url,
+    pub client: Url,
+    pub resources: Url,
+    pub modrinth: Url,
+    pub curseforge: Url,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            manifest: Url::parse(MANIFEST).unwrap(),
+            metadata: Url::parse(METADATA).unwrap(),
+            client: Url::parse(CLIENT).unwrap(),
+            resources: Url::parse("https://resources.download.minecraft.net/").unwrap(),
+            curseforge: Url::parse(CURSEFORGE).unwrap(),
+            modrinth: Url::parse("https://api.modrinth.com/v2/").unwrap(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Invalid {0} URL. Use HTTPS or an HTTP loopback address without credentials, query or fragment."
+)]
+pub struct InvalidEndpoint(pub &'static str);
+
+pub fn local_http(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+}
+
+fn safe(url: &Url) -> bool {
+    (url.scheme() == "https" || local_http(url))
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.query().is_none()
+}
+
+fn append(base: &Url, path: &str) -> Url {
+    let mut url = base.clone();
+    url.set_path(&format!(
+        "{}/{}",
+        base.path().trim_end_matches('/'),
+        path.trim_start_matches('/')
+    ));
+    url
+}
+
+fn route(raw: &str, base: &Url, default: &str, legacy: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if !safe(&url) || url.path() == "/" {
+        return None;
+    }
+    let prefix = format!("{}/", base.path().trim_end_matches('/'));
+    if url.origin() == base.origin() && url.path().starts_with(&prefix) && url.path() != prefix {
+        return Some(url.into());
+    }
+    if !url.as_str().starts_with(default) && !url.as_str().starts_with(legacy) {
+        return None;
+    }
+    Some(if base.as_str() == default {
+        url.into()
+    } else {
+        append(base, url.path()).into()
+    })
+}
+
+impl Endpoints {
+    pub fn validate(&self) -> Result<(), InvalidEndpoint> {
+        for (key, url) in [
+            ("manifest", &self.manifest),
+            ("metadata", &self.metadata),
+            ("client", &self.client),
+            ("resources", &self.resources),
+            ("modrinth", &self.modrinth),
+            ("curseforge", &self.curseforge),
+        ] {
+            if !safe(url) {
+                return Err(InvalidEndpoint(key));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn default_manifest(&self) -> bool {
+        self.manifest.as_str() == MANIFEST
+    }
+
+    pub fn packwiz_source(raw: &str) -> Result<Url, InvalidEndpoint> {
+        Url::parse(raw)
+            .ok()
+            .filter(safe)
+            .ok_or(InvalidEndpoint("packwiz"))
+    }
+
+    pub fn metadata_url(&self, raw: &str) -> Option<String> {
+        route(
+            raw,
+            &self.metadata,
+            METADATA,
+            "https://launchermeta.mojang.com/",
+        )
+    }
+
+    pub fn client_url(&self, raw: &str) -> Option<String> {
+        route(raw, &self.client, CLIENT, "https://launcher.mojang.com/")
+    }
+
+    pub fn asset_url(&self, prefix: &str, hash: &str) -> String {
+        append(&self.resources, &format!("{prefix}/{hash}")).into()
+    }
+
+    pub fn curseforge_projects_url(&self) -> String {
+        append(&self.curseforge, "mods").into()
+    }
+
+    pub fn official_curseforge(&self) -> bool {
+        self.curseforge.as_str().trim_end_matches('/') == CURSEFORGE.trim_end_matches('/')
+    }
+
+    pub fn projects_url(&self, ids_json: &str) -> String {
+        let mut url = append(&self.modrinth, "projects");
+        url.query_pairs_mut().append_pair("ids", ids_json);
+        url.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn routing_preserves_prefix_and_escaping_and_rejects_foreign_origins() {
+        let endpoints = Endpoints {
+            metadata: "https://piston-meta.mojang.com/mirror/".parse().unwrap(),
+            client: "https://proxy.example.org:8443/files".parse().unwrap(),
+            ..Default::default()
+        };
+        let expected = "https://piston-meta.mojang.com/mirror/a%20b";
+        for raw in ["https://PISTON-META.MOJANG.COM:443/a%20b", expected] {
+            assert_eq!(endpoints.metadata_url(raw).as_deref(), Some(expected));
+        }
+        assert_eq!(
+            endpoints
+                .client_url("https://launcher.mojang.com//dir/test.jar")
+                .as_deref(),
+            Some("https://proxy.example.org:8443/files/dir/test.jar")
+        );
+        for raw in [
+            "https://proxy.example.org:8443/files2/test",
+            "https://launcher.mojang.com.evil.example/file",
+            "https://user@launcher.mojang.com/file",
+            "http://127.0.0.1/file",
+        ] {
+            assert!(endpoints.client_url(raw).is_none());
+        }
+    }
+}

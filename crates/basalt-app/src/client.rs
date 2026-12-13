@@ -1,3 +1,4 @@
+use crate::transfer::Transfer;
 use crate::{Error, Metadata, Session};
 use basalt_network::{Artifact, Network};
 use basalt_platform::check_local_path;
@@ -5,19 +6,6 @@ use std::path::PathBuf;
 use tokio::{fs::File, io::AsyncWriteExt};
 
 const DOWNLOAD: &str = "minecraft-client";
-
-struct Transfer<'a> {
-    tasks: &'a mut basalt_tasks::Tasks,
-    id: i64,
-}
-
-impl Drop for Transfer<'_> {
-    fn drop(&mut self) {
-        if self.tasks.active().any(|task| task.id() == self.id) {
-            let _ = self.tasks.interrupt(self.id);
-        }
-    }
-}
 
 impl Session {
     /// A completed file is identified by its digest. A partial file is never
@@ -78,12 +66,7 @@ impl Session {
             .network
             .get_or_try_init(|| async { Network::new() })
             .await?;
-        let mut file = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&partial)
+        let mut file = crate::transfer::open_partial(&partial)
             .await
             .map_err(Error::ClientFile)?;
         let task = match previous {
@@ -119,18 +102,7 @@ impl Session {
             guard.tasks.begin_commit(task_id)?;
             std::fs::rename(&partial, &result.value).map_err(Error::ClientFile)
         });
-        match outcome {
-            Ok(()) => guard.tasks.committed(task_id)?,
-            Err(Error::Cancelled) => {
-                guard.tasks.cancel(task_id)?;
-                guard.tasks.rollback(task_id, || Ok(()))?;
-                return Err(Error::Cancelled);
-            }
-            Err(error) => {
-                guard.tasks.failed(task_id, error.to_string(), || Ok(()))?;
-                return Err(error);
-            }
-        }
+        guard.finish(outcome)?;
         Ok(result)
     }
 }

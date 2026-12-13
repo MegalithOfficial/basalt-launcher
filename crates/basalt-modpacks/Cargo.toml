@@ -1,0 +1,16 @@
+[package]
+name = "basalt-modpacks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hex = "0.4"
+md-5 = "0.11"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+sha1 = "0.10"
+sha2 = "0.11"
+thiserror.workspace = true
+toml = { version = "1", default-features = false, features = ["serde", "parse", "std"] }
