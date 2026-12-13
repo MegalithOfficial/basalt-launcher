@@ -6,9 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-thiserror.workspace = true
 basalt-platform.workspace = true
+
 rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

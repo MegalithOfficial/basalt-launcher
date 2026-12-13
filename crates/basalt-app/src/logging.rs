@@ -83,11 +83,13 @@ pub struct Logs {
 impl Logs {
     pub fn start(root: &Path, level: Level) -> Result<Self, Error> {
         let directory = root.join("logs");
+        basalt_platform::check_local_path(&directory)?;
         std::fs::create_dir_all(&directory)?;
-        if directory.symlink_metadata()?.is_symlink() {
-            return Err(Error::Logging(
-                "The log directory must not be a symlink".into(),
-            ));
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with("basalt.") {
+                basalt_platform::check_local_path(&entry.path())?;
+            }
         }
         let file = RollingFileAppender::builder()
             .rotation(Rotation::DAILY)
@@ -151,4 +153,16 @@ impl Logs {
     pub fn set_level(&self, level: Level) {
         *self.level.write().unwrap_or_else(|e| e.into_inner()) = level;
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn redirected_daily_log_is_rejected_before_any_append() {
+    let temp = tempfile::tempdir().unwrap();
+    let logs = temp.path().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    let target = temp.path().join("external");
+    std::os::unix::fs::symlink(&target, logs.join("basalt.2026-01-01.log")).unwrap();
+    assert!(Logs::start(temp.path(), Level::INFO).is_err());
+    assert!(!target.exists());
 }

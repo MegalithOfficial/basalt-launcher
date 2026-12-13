@@ -1,0 +1,15 @@
+[package]
+name = "basalt-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+httpdate = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "io-util"] }

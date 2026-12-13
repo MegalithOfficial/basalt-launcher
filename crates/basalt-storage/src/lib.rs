@@ -5,10 +5,12 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::Path;
 
 const APPLICATION_ID: i64 = 0x4241534c;
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Cannot access metadata storage: {0}")]
+    Path(#[from] std::io::Error),
     #[error("Cannot access the development database: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("Unrecognized database. Expected a native Basalt development database.")]
@@ -33,7 +35,7 @@ fn connect(path: &Path) -> Result<Connection, Error> {
     let id: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match (id, version) {
-        (APPLICATION_ID, VERSION) => {}
+        (APPLICATION_ID, 1..=VERSION) => {}
         (APPLICATION_ID, other) => return Err(Error::Schema(other)),
         (0, 0)
             if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
@@ -42,9 +44,17 @@ fn connect(path: &Path) -> Result<Connection, Error> {
         {
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
         }
         _ => return Err(Error::Foreign),
+    }
+    if version < 2 {
+        tx.execute_batch(
+            "CREATE TABLE metadata_cache (
+            key TEXT PRIMARY KEY,
+            body BLOB NOT NULL
+        ) STRICT;",
+        )?;
+        tx.pragma_update(None, "user_version", VERSION)?;
     }
     tx.commit()?;
     Ok(db)
@@ -60,6 +70,14 @@ pub struct Pending {
 
 impl Storage {
     pub fn open(profile: Profile) -> Result<Self, Error> {
+        for file in [
+            "native.sqlite3",
+            "native.sqlite3-journal",
+            "native.sqlite3-wal",
+            "native.sqlite3-shm",
+        ] {
+            basalt_platform::check_local_path(&profile.root().join(file))?;
+        }
         Ok(Self {
             db: connect(&profile.root().join("native.sqlite3"))?,
             profile,
@@ -68,6 +86,24 @@ impl Storage {
 
     pub fn root(&self) -> &Path {
         self.profile.root()
+    }
+
+    pub fn metadata(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .db
+            .query_row("SELECT body FROM metadata_cache WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn cache_metadata(&self, key: &str, body: &[u8]) -> Result<(), Error> {
+        self.db.execute(
+            "INSERT INTO metadata_cache(key,body) VALUES(?1,?2)
+            ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE body<>excluded.body",
+            params![key, body],
+        )?;
+        Ok(())
     }
 
     pub fn preference(&self, section: &str) -> Result<Option<String>, Error> {
@@ -148,6 +184,37 @@ fn expect_one(rows: usize) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrading_v1_preserves_preferences_and_incomplete_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("v1");
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "INSERT INTO preferences VALUES('test','42');
+            INSERT INTO operations(resource,kind) VALUES('game','install');",
+        )
+        .unwrap();
+        drop(db);
+        let db = connect(&file).unwrap();
+        assert_eq!(
+            db.query_row("SELECT value FROM preferences", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "42"
+        );
+        assert_eq!(
+            db.query_row("SELECT kind FROM operations", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "install"
+        );
+        db.execute("INSERT INTO metadata_cache VALUES('manifest',x'00')", [])
+            .unwrap();
+    }
 
     #[test]
     fn rejects_foreign_and_future_schemas_without_replacing_them() {

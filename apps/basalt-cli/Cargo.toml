@@ -8,7 +8,9 @@ publish.workspace = true
 [dependencies]
 basalt-app.workspace = true
 basalt-platform.workspace = true
+
 clap = { version = "4", features = ["derive"] }
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

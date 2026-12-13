@@ -8,5 +8,6 @@ publish.workspace = true
 [dependencies]
 basalt-app.workspace = true
 basalt-platform.workspace = true
+
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }

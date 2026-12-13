@@ -15,6 +15,36 @@ pub fn data_dir() -> io::Result<PathBuf> {
     Ok(base.join(APP_ID))
 }
 
+/// Reject existing redirected entries before passing profile paths to file-backed libraries.
+pub fn check_local_path(path: &Path) -> io::Result<()> {
+    let meta = match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    #[cfg(windows)]
+    let redirected = {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & REPARSE_POINT != 0
+    };
+    #[cfg(not(windows))]
+    let redirected = meta.is_symlink();
+    if redirected || !(meta.is_dir() || meta.is_file()) {
+        return Err(io::Error::other(format!(
+            "Unexpected development profile entry: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_file() && meta.nlink() > 1 {
+            return Err(io::Error::other("Refusing a hard-linked profile file"));
+        }
+    }
+    Ok(())
+}
+
 /// Keep the lock alive until the desktop process closes.
 pub struct Profile {
     root: PathBuf,
@@ -32,18 +62,17 @@ impl Profile {
     }
 
     fn open_at(root: PathBuf) -> io::Result<Self> {
+        check_local_path(&root)?;
         fs::create_dir_all(&root)?;
-        if root.symlink_metadata()?.file_type().is_symlink() {
-            return Err(io::Error::other(
-                "The Basalt Dev directory must not be a symlink",
-            ));
-        }
+        let root = root.canonicalize()?;
+        let path = root.join("desktop.lock");
+        check_local_path(&path)?;
         let lock = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(root.join("desktop.lock"))?;
+            .open(path)?;
         match lock.try_lock() {
             Ok(()) => Ok(Self { root, _lock: lock }),
             Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
@@ -73,12 +102,31 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join(APP_ID);
         let first = Profile::open_at(root.clone()).unwrap();
-        assert_eq!(first.root(), root);
+        assert_eq!(first.root(), root.canonicalize().unwrap());
         assert!(
             matches!(Profile::open_at(root.clone()), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
         drop(first);
         Profile::open_at(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_a_linked_data_parent_but_never_follows_a_lock_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("data");
+        fs::create_dir(&base).unwrap();
+        let parent = temp.path().join("alias");
+        std::os::unix::fs::symlink(&base, &parent).unwrap();
+        let profile = Profile::open_at(parent.join(APP_ID)).unwrap();
+        assert_eq!(profile.root(), base.canonicalize().unwrap().join(APP_ID));
+        drop(profile);
+        let second = temp.path().join("second");
+        fs::create_dir(&second).unwrap();
+        let target = temp.path().join("unexpected");
+        std::os::unix::fs::symlink(&target, second.join("desktop.lock")).unwrap();
+        assert!(Profile::open_at(second).is_err());
+        assert!(!target.exists());
     }
 
     #[cfg(unix)]

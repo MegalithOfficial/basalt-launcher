@@ -12,12 +12,16 @@ publish = false
 
 [workspace.dependencies]
 basalt-app = { path = "crates/basalt-app" }
+basalt-minecraft = { path = "crates/basalt-minecraft" }
+basalt-network = { path = "crates/basalt-network" }
+basalt-platform = { path = "crates/basalt-platform" }
 basalt-storage = { path = "crates/basalt-storage" }
 basalt-tasks = { path = "crates/basalt-tasks" }
-thiserror = "2"
+
 tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "time", "net"] }
 tracing = "0.1"
-basalt-platform = { path = "crates/basalt-platform" }
 
 [profile.dev]
 debug = 0

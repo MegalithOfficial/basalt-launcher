@@ -1,0 +1,251 @@
+//! Bounded HTTP reads for launcher metadata. Dropping a request future stops
+//! waiting for a permit, retry timer or response body.
+
+use reqwest::{Client, StatusCode, header::RETRY_AFTER};
+use std::{
+    collections::VecDeque,
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::Instant,
+};
+
+pub const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+const WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("HTTP {0}")]
+    Status(StatusCode),
+    #[error("Metadata exceeds the 16 MiB limit")]
+    TooLarge,
+    #[error("Network request failed: {0}")]
+    Transport(#[source] reqwest::Error),
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error.without_url())
+    }
+}
+
+pub struct Network {
+    client: Client,
+    slots: Semaphore,
+    starts: Mutex<VecDeque<Instant>>,
+}
+
+impl Network {
+    pub fn new() -> Result<Self, Error> {
+        let client = Client::builder()
+            .user_agent(concat!(
+                "MegalithOfficial/basalt-launcher/",
+                env!("CARGO_PKG_VERSION"),
+                " (github.com/MegalithOfficial/basalt-launcher)"
+            ))
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(45))
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Self::with_client(client))
+    }
+
+    fn with_client(client: Client) -> Self {
+        Self {
+            client,
+            slots: Semaphore::new(8),
+            starts: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    async fn wait_for_budget(&self) {
+        loop {
+            let mut starts = self.starts.lock().await;
+            let now = Instant::now();
+            while starts
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= WINDOW)
+            {
+                starts.pop_front();
+            }
+            if starts.len() < 250 {
+                starts.push_back(now);
+                return;
+            }
+            let deadline = starts[0] + WINDOW;
+            drop(starts);
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+
+    pub async fn get(&self, url: &str) -> Result<Vec<u8>, Error> {
+        for attempt in 0..10 {
+            let mut delay = None;
+            let result = self.once(url, &mut delay).await;
+            let retry = match &result {
+                Err(Error::Transport(e)) => {
+                    e.is_connect() || e.is_timeout() || e.is_body() || e.is_decode()
+                }
+                Err(Error::Status(s)) => {
+                    s.is_server_error() || matches!(s.as_u16(), 408 | 425 | 429)
+                }
+                _ => false,
+            };
+            if !retry || attempt == 9 {
+                return result;
+            }
+            let backoff = Duration::from_millis(400 << attempt).min(Duration::from_secs(20));
+            tokio::time::sleep(delay.unwrap_or(backoff)).await;
+        }
+        unreachable!()
+    }
+
+    async fn once(&self, url: &str, delay: &mut Option<Duration>) -> Result<Vec<u8>, Error> {
+        let _slot = self
+            .slots
+            .acquire()
+            .await
+            .expect("private semaphore never closed");
+        self.wait_for_budget().await;
+        let mut response = self.client.get(url).send().await?;
+        if response.status() != StatusCode::OK {
+            *delay = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .and_then(retry_after);
+            return Err(Error::Status(response.status()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_METADATA_BYTES as u64)
+        {
+            return Err(Error::TooLarge);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
+                return Err(Error::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+fn retry_after(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let wait = match text.parse::<u64>() {
+        Ok(seconds) => Duration::from_secs(seconds),
+        Err(_) => httpdate::parse_http_date(text)
+            .ok()?
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+    };
+    Some(wait.min(Duration::from_secs(300)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    async fn server(replies: &'static [&'static str]) -> (Network, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        (Network::with_client(client), url)
+    }
+
+    #[tokio::test]
+    async fn retries_a_rate_limit_and_an_incomplete_body() {
+        let (net, url) = server(&[
+            "HTTP/1.1 429 Slow\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone",
+        ])
+        .await;
+        assert_eq!(net.get(&url).await.unwrap(), b"done");
+        assert_eq!(net.starts.lock().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn refuses_partial_oversized_and_missing_metadata_without_retry() {
+        let (net, url) = server(&[
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n",
+            "HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        assert!(matches!(
+            net.get(&url).await,
+            Err(Error::Status(StatusCode::PARTIAL_CONTENT))
+        ));
+        assert!(matches!(net.get(&url).await, Err(Error::TooLarge)));
+        assert!(matches!(
+            net.get(&url).await,
+            Err(Error::Status(StatusCode::NOT_FOUND))
+        ));
+        assert_eq!(net.starts.lock().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn limits_streams_without_a_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let chunk = vec![0; 64 * 1024];
+            for _ in 0..=MAX_METADATA_BYTES / chunk.len() {
+                if stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let net = Network::with_client(Client::builder().no_proxy().build().unwrap());
+        assert!(matches!(net.get(&url).await, Err(Error::TooLarge)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_expires_and_cancelled_waiters_do_not_spend_budget() {
+        let net = Network::new().unwrap();
+        for _ in 0..250 {
+            net.wait_for_budget().await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), net.wait_for_budget())
+                .await
+                .is_err()
+        );
+        assert_eq!(net.starts.lock().await.len(), 250);
+        net.wait_for_budget().await;
+        assert_eq!(net.starts.lock().await.len(), 1);
+    }
+
+    #[test]
+    fn honors_retry_dates_and_caps_waits() {
+        assert_eq!(retry_after("900"), Some(Duration::from_secs(300)));
+        assert_eq!(
+            retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after("invalid"), None);
+    }
+}

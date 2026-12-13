@@ -1,5 +1,7 @@
 //! Shared application operations for the native desktop and CLI.
 
+mod catalog;
+pub use catalog::Metadata;
 mod logging;
 pub use logging::Record;
 
@@ -12,6 +14,16 @@ pub use tracing::Level;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Metadata request timed out")]
+    MetadataTimeout,
+    #[error(transparent)]
+    Network(#[from] basalt_network::Error),
+    #[error(transparent)]
+    Minecraft(#[from] basalt_minecraft::Error),
+    #[error("No verified local metadata for {0}. Connect to the internet to fetch it.")]
+    NotCached(String),
+    #[error("Cannot refresh Minecraft versions ({refresh}). Local copy unavailable ({local}).")]
+    NoCatalog { refresh: String, local: String },
     #[error("Cannot open the development profile: {0}")]
     Profile(#[from] std::io::Error),
     #[error(transparent)]
@@ -84,6 +96,7 @@ pub fn parse_level(input: &str) -> Result<Level, Error> {
 }
 
 pub struct Session {
+    network: tokio::sync::OnceCell<basalt_network::Network>,
     logging: logging::Logs,
     tasks: Tasks,
     storage: Rc<Storage>,
@@ -144,6 +157,7 @@ impl Session {
             "Opened development profile"
         );
         Ok(Self {
+            network: tokio::sync::OnceCell::new(),
             logging,
             tasks,
             storage,
