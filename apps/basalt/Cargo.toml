@@ -1,0 +1,11 @@
+[package]
+name = "basalt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+basalt-platform.workspace = true
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["apps/*", "crates/*"]
+default-members = ["apps/basalt"]
+exclude = ["src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+basalt-platform = { path = "crates/basalt-platform" }
+
+[profile.dev]
+debug = 0

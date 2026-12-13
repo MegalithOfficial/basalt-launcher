@@ -29,3 +29,6 @@ docs/*.md
 .envrc
 devenv.*
 /result
+
+# Native Cargo workspace
+/target/
