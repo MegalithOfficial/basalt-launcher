@@ -9,6 +9,9 @@ const CURSEFORGE: &str = "https://api.curseforge.com/v1/";
 const MODRINTH_CDN: &str = "https://cdn.modrinth.com/";
 const CURSEFORGE_CDN: &str = "https://mediafilez.forgecdn.net/";
 const CURSEFORGE_EDGE: &str = "https://edge.forgecdn.net/";
+const ADOPTIUM: &str = "https://api.adoptium.net/v3/";
+const TEMURIN: &str = "https://github.com/adoptium/";
+const RELEASE_ASSETS: &str = "https://release-assets.githubusercontent.com/";
 const LIBRARIES: &str = "https://libraries.minecraft.net/";
 const CLIENT: &str = "https://piston-data.mojang.com/";
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -18,6 +21,9 @@ const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_
 pub struct Endpoints {
     pub manifest: Url,
     pub metadata: Url,
+    pub adoptium: Url,
+    pub temurin: Url,
+    pub release_assets: Url,
     pub libraries: Url,
     pub client: Url,
     pub resources: Url,
@@ -35,6 +41,9 @@ impl Default for Endpoints {
             curseforge_cdn: Url::parse(CURSEFORGE_CDN).unwrap(),
             manifest: Url::parse(MANIFEST).unwrap(),
             metadata: Url::parse(METADATA).unwrap(),
+            adoptium: Url::parse(ADOPTIUM).unwrap(),
+            temurin: Url::parse(TEMURIN).unwrap(),
+            release_assets: Url::parse(RELEASE_ASSETS).unwrap(),
             libraries: Url::parse(LIBRARIES).unwrap(),
             client: Url::parse(CLIENT).unwrap(),
             resources: Url::parse("https://resources.download.minecraft.net/").unwrap(),
@@ -98,6 +107,9 @@ impl Endpoints {
         for (key, url) in [
             ("manifest", &self.manifest),
             ("metadata", &self.metadata),
+            ("adoptium", &self.adoptium),
+            ("temurin", &self.temurin),
+            ("release-assets", &self.release_assets),
             ("libraries", &self.libraries),
             ("client", &self.client),
             ("resources", &self.resources),
@@ -132,6 +144,60 @@ impl Endpoints {
             METADATA,
             "https://launchermeta.mojang.com/",
         )
+    }
+
+    pub fn java_releases(&self, major: u32, os: &str, arch: &str, image: &str) -> Url {
+        let mut url = append(
+            &self.adoptium,
+            &format!("assets/feature_releases/{major}/ga"),
+        );
+        url.query_pairs_mut().extend_pairs([
+            ("architecture", arch),
+            ("heap_size", "normal"),
+            ("image_type", image),
+            ("jvm_impl", "hotspot"),
+            ("os", os),
+            ("page", "0"),
+            ("page_size", "1"),
+            ("project", "jdk"),
+            ("sort_method", "DEFAULT"),
+            ("sort_order", "DESC"),
+            ("vendor", "eclipse"),
+        ]);
+        url
+    }
+
+    pub fn java_archive(&self, raw: &str, major: u32, filename: &str) -> Option<Url> {
+        let url = Url::parse(raw).ok()?;
+        if !safe(&url) {
+            return None;
+        }
+        let prefix = format!("{}/", self.temurin.as_str().trim_end_matches('/'));
+        let path = url
+            .as_str()
+            .strip_prefix(TEMURIN)
+            .or_else(|| url.as_str().strip_prefix(&prefix))?;
+        let suffix = path.strip_prefix(&format!("temurin{major}-binaries/releases/download/"))?;
+        let (tag, name) = suffix.split_once('/')?;
+        if tag.is_empty() || name != filename || name.contains('/') {
+            return None;
+        }
+        Some(append(&self.temurin, path))
+    }
+
+    // A signed release URL is used as-is, never forwarded to another host.
+    pub fn java_redirect(&self, from: &str, location: &str) -> Option<Url> {
+        let url = Url::parse(location).ok()?;
+        let prefix = format!("{}/", self.release_assets.path().trim_end_matches('/'));
+        let base = format!("{}/", self.temurin.as_str().trim_end_matches('/'));
+        (from.starts_with(&base)
+            && (url.scheme() == "https" || (local_http(&url) && self.temurin.as_str() != TEMURIN))
+            && url.origin() == self.release_assets.origin()
+            && url.path().starts_with(&prefix)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none())
+        .then_some(url)
     }
 
     pub fn library_url(&self, raw: &str) -> Option<String> {
@@ -259,6 +325,31 @@ mod tests {
             "http://127.0.0.1/file",
         ] {
             assert!(endpoints.client_url(raw).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod java_tests {
+    use super::*;
+    #[test]
+    fn temurin_archive_and_signed_redirects_reject_foreign_origins() {
+        let endpoints = Endpoints::default();
+        let url = "https://github.com/adoptium/temurin17-binaries/releases/download/tag/file.zip";
+        assert!(endpoints.java_archive(url, 17, "file.zip").is_some());
+        assert!(endpoints.java_archive(url, 21, "file.zip").is_none());
+        assert!(
+            endpoints
+                .java_archive(&url.replace("adoptium", "other"), 17, "file.zip")
+                .is_none()
+        );
+        for location in [
+            "https://release-assets.githubusercontent.com.evil.example/file",
+            "https://release-assets.githubusercontent.com:444/file",
+            "http://release-assets.githubusercontent.com/file",
+            "https://user@release-assets.githubusercontent.com/file",
+        ] {
+            assert!(endpoints.java_redirect(url, location).is_none());
         }
     }
 }

@@ -15,34 +15,43 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(clap::Args)]
+struct UrlOptions {
+    #[arg(long)]
+    manifest: Option<String>,
+    #[arg(long)]
+    metadata: Option<String>,
+    #[arg(long)]
+    adoptium: Option<String>,
+    #[arg(long)]
+    temurin: Option<String>,
+    #[arg(long)]
+    release_assets: Option<String>,
+    #[arg(long)]
+    libraries: Option<String>,
+    #[arg(long)]
+    client: Option<String>,
+    #[arg(long)]
+    resources: Option<String>,
+    #[arg(long)]
+    modrinth: Option<String>,
+    #[arg(long)]
+    curseforge: Option<String>,
+    #[arg(long)]
+    curseforge_web: Option<String>,
+    #[arg(long)]
+    modrinth_cdn: Option<String>,
+    #[arg(long)]
+    curseforge_cdn: Option<String>,
+    /// Start with the built-in service URLs.
+    #[arg(long)]
+    reset: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show or update service URLs. Omitted options keep their saved values.
-    Urls {
-        #[arg(long)]
-        manifest: Option<String>,
-        #[arg(long)]
-        metadata: Option<String>,
-        #[arg(long)]
-        libraries: Option<String>,
-        #[arg(long)]
-        client: Option<String>,
-        #[arg(long)]
-        resources: Option<String>,
-        #[arg(long)]
-        modrinth: Option<String>,
-        #[arg(long)]
-        curseforge: Option<String>,
-        #[arg(long)]
-        curseforge_web: Option<String>,
-        #[arg(long)]
-        modrinth_cdn: Option<String>,
-        #[arg(long)]
-        curseforge_cdn: Option<String>,
-        /// Start with the built-in service URLs.
-        #[arg(long)]
-        reset: bool,
-    },
+    Urls(Box<UrlOptions>),
     /// Inspect a local or remote pack.toml without installing it.
     Packwiz { source: String },
     /// Import packwiz client files into a new development instance.
@@ -53,6 +62,23 @@ enum Command {
         /// Allow restricted CurseForge pages to open without the first interactive prompt.
         #[arg(long)]
         open_browser: bool,
+    },
+    /// Detect and probe system and managed Java runtimes.
+    ListJava,
+    /// Check Java compatibility for a Minecraft version.
+    JavaStatus {
+        version: String,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Install managed Temurin runtimes, optionally selecting one for an instance.
+    InstallJava {
+        #[arg(required = true)]
+        majors: Vec<u32>,
+        #[arg(long)]
+        instance: Option<String>,
     },
     /// List development instances.
     Instances,
@@ -91,6 +117,8 @@ enum Command {
     FetchAssets { id: String },
     /// Verify vanilla libraries for this platform without extracting or launching them.
     FetchLibraries { id: String },
+    /// Verify the classpath and test native extraction in a temporary launch directory.
+    PrepareLibraries { id: String },
     /// Download and verify a Minecraft client JAR without starting it.
     FetchClient { id: String },
     /// Show the saved development settings.
@@ -135,6 +163,31 @@ async fn approve_downloads() -> Result<(), basalt_app::Error> {
     }
 }
 
+async fn interrupt() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn report_cache(progress: basalt_app::CacheProgress) {
+    if progress.verified.is_multiple_of(100) {
+        eprintln!("Verified {}/{} files", progress.verified, progress.total);
+    }
+}
+
+fn print_cache(
+    out: &mut impl Write,
+    result: basalt_app::Metadata<basalt_app::CacheProgress>,
+) -> io::Result<()> {
+    for warning in result.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    let p = result.value;
+    writeln!(
+        out,
+        "{} verified files, {} reused, {} bytes",
+        p.verified, p.reused, p.verified_bytes
+    )
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let cli = Cli::parse();
@@ -161,19 +214,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             return Ok(());
         }
-        Some(Command::Urls {
-            manifest,
-            metadata,
-            client,
-            resources,
-            modrinth,
-            curseforge,
-            curseforge_web,
-            libraries,
-            modrinth_cdn,
-            curseforge_cdn,
-            reset,
-        }) => {
+        Some(Command::Urls(options)) => {
+            let UrlOptions {
+                manifest,
+                metadata,
+                client,
+                resources,
+                modrinth,
+                curseforge,
+                curseforge_web,
+                adoptium,
+                temurin,
+                release_assets,
+                libraries,
+                modrinth_cdn,
+                curseforge_cdn,
+                reset,
+            } = *options;
             let defaults = basalt_app::Endpoints::default();
             let mut urls = if reset {
                 defaults.clone()
@@ -189,6 +246,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (&mut urls.modrinth, modrinth),
                 (&mut urls.curseforge, curseforge),
                 (&mut urls.curseforge_web, curseforge_web),
+                (&mut urls.adoptium, adoptium),
+                (&mut urls.temurin, temurin),
+                (&mut urls.release_assets, release_assets),
                 (&mut urls.libraries, libraries),
                 (&mut urls.modrinth_cdn, modrinth_cdn),
                 (&mut urls.curseforge_cdn, curseforge_cdn),
@@ -213,6 +273,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "curseforge-web",
                     urls.curseforge_web,
                     defaults.curseforge_web,
+                ),
+                ("adoptium", urls.adoptium, defaults.adoptium),
+                ("temurin", urls.temurin, defaults.temurin),
+                (
+                    "release-assets",
+                    urls.release_assets,
+                    defaults.release_assets,
                 ),
                 ("libraries", urls.libraries, defaults.libraries),
                 ("modrinth-cdn", urls.modrinth_cdn, defaults.modrinth_cdn),
@@ -319,39 +386,85 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Some(command @ (Command::FetchAssets { .. } | Command::FetchLibraries { .. })) => {
-            let cancel = async {
-                let _ = tokio::signal::ctrl_c().await;
-            };
-            let report = |p: basalt_app::CacheProgress| {
-                if p.verified.is_multiple_of(100) {
-                    eprintln!("Verified {}/{} files", p.verified, p.total);
-                }
-            };
-            let result = match command {
-                Command::FetchAssets { id } => session.fetch_assets(&id, cancel, report).await?,
-                Command::FetchLibraries { id } => {
-                    session.fetch_libraries(&id, cancel, report).await?
-                }
-                _ => unreachable!(),
-            };
+        Some(Command::ListJava) => {
+            for java in session.list_java().await? {
+                writeln!(out, "Java {}\t{}", java.major, java.path.display())?;
+            }
+            return Ok(());
+        }
+        Some(Command::JavaStatus {
+            version,
+            instance,
+            offline,
+        }) => {
+            let result = session
+                .java_status(&version, instance.as_deref(), offline)
+                .await?;
             for warning in result.warnings {
                 eprintln!("Warning: {warning}");
             }
-            let p = result.value;
+            let status = result.value;
             writeln!(
                 out,
-                "{} verified files, {} reused, {} bytes",
-                p.verified, p.reused, p.verified_bytes
+                "Requires Java {}\tcompatible={}",
+                status.required,
+                status.compatible()
+            )?;
+            if let Some(java) = status.selected {
+                writeln!(out, "Java {}\t{}", java.major, java.path.display())?;
+            }
+            return Ok(());
+        }
+        Some(Command::InstallJava {
+            mut majors,
+            instance,
+        }) => {
+            majors.sort_unstable();
+            majors.dedup();
+            if instance.is_some() && majors.len() != 1 {
+                return Err("Select exactly one Java major for an instance".into());
+            }
+            for major in majors {
+                let path = session
+                    .install_java(major, instance.as_deref(), interrupt())
+                    .await?;
+                writeln!(out, "Java {major}\t{}", path.display())?;
+            }
+            return Ok(());
+        }
+        Some(Command::PrepareLibraries { id }) => {
+            let result = session
+                .prepare_libraries(&id, interrupt(), report_cache)
+                .await?;
+            for warning in result.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            writeln!(
+                out,
+                "{} classpath entries, {} temporary native files",
+                result.value.classpath.len(),
+                result.value.native_files
+            )?;
+            return Ok(());
+        }
+        Some(Command::FetchAssets { id }) => {
+            print_cache(
+                &mut out,
+                session.fetch_assets(&id, interrupt(), report_cache).await?,
+            )?;
+            return Ok(());
+        }
+        Some(Command::FetchLibraries { id }) => {
+            print_cache(
+                &mut out,
+                session
+                    .fetch_libraries(&id, interrupt(), report_cache)
+                    .await?,
             )?;
             return Ok(());
         }
         Some(Command::FetchClient { id }) => {
-            let result = session
-                .fetch_client(&id, async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await?;
+            let result = session.fetch_client(&id, interrupt()).await?;
             for warning in result.warnings {
                 eprintln!("Warning: {warning}");
             }

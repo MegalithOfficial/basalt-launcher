@@ -524,3 +524,86 @@ async fn library_mirror_fetches_shared_content_once_and_repairs_corrupt_jar() {
     assert_eq!(repaired.value.reused, 0);
     assert_eq!(fs::read(path).unwrap(), b"jar");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn java_fallback_follows_one_signed_redirect_and_rejects_bad_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    let server = Server::bind().await;
+    session
+        .save_endpoints(Endpoints {
+            adoptium: server.url("/api/"),
+            temurin: server.url("/mirror"),
+            release_assets: server.url("/assets/"),
+            ..Default::default()
+        })
+        .unwrap();
+    let body = json!([{"version_data":{"major":17},"binaries":[{
+        "os":"linux","architecture":"x64","image_type":"jdk","jvm_impl":"hotspot",
+        "package":{"name":"jdk.tar.gz","size":3,"checksum":"a".repeat(64),
+            "link":"https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17%2B1/jdk.tar.gz"}
+    }]}]).to_string();
+    let result = run(session.install_java(17,None,pending()),async {
+        for (kind,reply) in [("jre","[]"),("jdk",body.as_str())] {
+            let (socket,req)=server.accept().await;
+            assert!(req.starts_with("GET /api/assets/feature_releases/17/ga?"));
+            assert!(req.contains(&format!("image_type={kind}&")));
+            respond(socket,reply).await;
+        }
+        let (mut socket,req)=server.accept().await;
+        assert!(req.starts_with("GET /mirror/temurin17-binaries/releases/download/jdk-17%2B1/jdk.tar.gz "));
+        let location=server.url("/assets/package?signature=abc%2B");
+        socket.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        server.serve("/assets/package?signature=abc%2B","bad").await;
+    }).await;
+    assert!(
+        matches!(result, Err(Error::Java(basalt_java::Error::Integrity))),
+        "{result:?}"
+    );
+    assert!(session.storage.pending().unwrap().is_empty());
+    assert_eq!(
+        session.root().join("runtimes").read_dir().unwrap().count(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installed_java_is_recovered_offline_and_pinned_only_to_the_selected_instance() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    let instance = basalt_instances::Import::plan(session.root(), "A", Default::default()).unwrap();
+    instance.create().unwrap();
+    instance.prepare(b"{}").unwrap();
+    instance.publish().unwrap();
+    let id = instance.instance.id;
+    let target = basalt_java::Target::current(17).unwrap();
+    let root = session.root().join("runtimes").join(target.key());
+    let backup = root.with_extension("previous");
+    fs::create_dir_all(backup.join("bin")).unwrap();
+    let binary = backup.join("bin/java");
+    fs::write(
+        &binary,
+        "#!/bin/sh\necho 'openjdk version \"17.0.1\"' >&2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let installed = session.install_java(17, None, pending()).await.unwrap();
+    assert_eq!(installed, root.join("bin/java"));
+    assert!(!backup.exists());
+    assert_eq!(session.instance_java(&id).unwrap(), None);
+    session
+        .install_java(17, Some(&id), pending())
+        .await
+        .unwrap();
+    drop(session);
+    let mut session = open(&dir);
+    assert_eq!(session.instance_java(&id).unwrap(), Some(installed.clone()));
+    assert!(matches!(
+        session.install_java(21, Some(&id), async {}).await,
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(session.instance_java(&id).unwrap(), Some(installed));
+}

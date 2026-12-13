@@ -1,0 +1,224 @@
+use crate::parse_major;
+use std::{
+    collections::HashSet,
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, process::Command, task::JoinSet, time::timeout};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runtime {
+    pub path: PathBuf,
+    pub major: u32,
+}
+
+pub(super) async fn probe(path: &Path) -> io::Result<Option<u32>> {
+    let mut command = Command::new(path);
+    command
+        .kill_on_drop(true)
+        .arg("-version")
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    if let Some(parent) = path.parent() {
+        command.current_dir(parent);
+    }
+    let mut child = command.spawn()?;
+    let mut stderr = child.stderr.take().unwrap().take(65536);
+    let mut stdout = child.stdout.take().unwrap().take(65536);
+    let mut err = Vec::new();
+    let mut out = Vec::new();
+    let (status, _, _) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            child.wait(),
+            stderr.read_to_end(&mut err),
+            stdout.read_to_end(&mut out)
+        )
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    if !status.success() {
+        return Ok(None);
+    }
+    Ok([err, out]
+        .iter()
+        .find_map(|bytes| parse_major(&String::from_utf8_lossy(bytes))))
+}
+
+fn managed_path(managed: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(managed) else {
+        return true;
+    };
+    let Some(name) = relative.iter().next().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(target) = name
+        .strip_prefix("temurin-")
+        .and_then(|s| s.split('-').next())
+        .and_then(|s| s.parse().ok())
+        .and_then(|major| crate::Target::current(major).ok())
+    else {
+        return false;
+    };
+    target.key() == name
+        && path
+            .ancestors()
+            .take_while(|p| *p != managed)
+            .all(|p| basalt_platform::check_local_path(p).is_ok())
+}
+
+fn candidates(managed: &Path, explicit: Option<PathBuf>) -> Vec<PathBuf> {
+    let binary = if cfg!(windows) { "java.exe" } else { "java" };
+    let mut files: Vec<_> = explicit.into_iter().collect();
+    if let Some(home) = env::var_os("JAVA_HOME") {
+        files.push(PathBuf::from(home).join("bin").join(binary));
+    }
+    if let Some(path) = env::var_os("PATH") {
+        files.extend(
+            env::split_paths(&path)
+                .filter(|p| p.is_absolute())
+                .map(|dir| dir.join(binary)),
+        );
+    }
+    let mut roots = vec![managed.to_owned()];
+    if cfg!(windows) {
+        for base in ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(env::var_os)
+        {
+            for vendor in [
+                "Java",
+                "Eclipse Adoptium",
+                "Microsoft",
+                "Zulu",
+                "Amazon Corretto",
+            ] {
+                roots.push(Path::new(&base).join(vendor));
+            }
+        }
+    } else {
+        roots.extend(
+            [
+                "/usr/lib/jvm",
+                "/usr/lib64/jvm",
+                "/usr/java",
+                "/opt/java",
+                "/Library/Java/JavaVirtualMachines",
+                "/System/Library/Java/JavaVirtualMachines",
+            ]
+            .map(PathBuf::from),
+        );
+    }
+    if let Some(home) = dirs::home_dir() {
+        files.push(home.join(".nix-profile/bin").join(binary));
+        for folder in [
+            ".sdkman/candidates/java",
+            ".asdf/installs/java",
+            ".jdks",
+            ".gradle/jdks",
+            ".jenv/versions",
+            ".local/share/mise/installs/java",
+            "Library/Java/JavaVirtualMachines",
+            "scoop/apps",
+        ] {
+            roots.push(home.join(folder));
+        }
+    }
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        let mut bases = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+        bases.sort();
+        for base in bases {
+            for layout in ["bin", "Contents/Home/bin", "jre/bin", "current/bin"] {
+                files.push(base.join(layout).join(binary));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    files
+        .into_iter()
+        .filter(|p| p.is_absolute() && managed_path(managed, p) && p.is_file())
+        .filter_map(|p| p.canonicalize().ok())
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+}
+
+pub async fn discover(
+    profile: &Path,
+    explicit: Option<PathBuf>,
+) -> Result<Vec<Runtime>, crate::Error> {
+    let managed = profile.join("runtimes");
+    basalt_platform::check_local_path(&managed)?;
+    let mut paths = tokio::task::spawn_blocking(move || candidates(&managed, explicit))
+        .await?
+        .into_iter()
+        .enumerate();
+    let mut workers = JoinSet::new();
+    let mut found = Vec::new();
+    loop {
+        while workers.len() < 4 {
+            let Some((index, path)) = paths.next() else {
+                break;
+            };
+            workers.spawn(async move {
+                let major = probe(&path).await.ok()??;
+                Some((index, Runtime { path, major }))
+            });
+        }
+        let Some(result) = workers.join_next().await else {
+            break;
+        };
+        if let Some(runtime) = result? {
+            found.push(runtime);
+        }
+    }
+    found.sort_by_key(|(index, runtime)| (std::cmp::Reverse(runtime.major), *index));
+    Ok(found.into_iter().map(|(_, runtime)| runtime).collect())
+}
+
+/// A pinned Java always wins. Without a suitable runtime, return the newest
+/// detected version so callers can explain what is missing.
+pub fn select<'a>(
+    runtimes: &'a [Runtime],
+    required: u32,
+    pinned: Option<&Path>,
+) -> Option<&'a Runtime> {
+    pinned
+        .and_then(|p| p.canonicalize().ok())
+        .and_then(|p| runtimes.iter().find(|r| r.path == p))
+        .or_else(|| {
+            runtimes
+                .iter()
+                .filter(|r| r.major >= required)
+                .min_by_key(|r| r.major)
+        })
+        .or_else(|| runtimes.iter().max_by_key(|r| r.major))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_symlink_is_not_a_valid_candidate_even_if_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("runtimes");
+        let java = managed
+            .join(crate::Target::current(17).unwrap().key())
+            .join("bin/java");
+        fs::create_dir_all(java.parent().unwrap()).unwrap();
+        let outside = dir.path().join("other");
+        fs::write(&outside, b"other").unwrap();
+        std::os::unix::fs::symlink(&outside, &java).unwrap();
+        assert!(!candidates(&managed, Some(java)).contains(&outside.canonicalize().unwrap()));
+    }
+}

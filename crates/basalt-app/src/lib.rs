@@ -7,7 +7,9 @@ mod catalog;
 mod client;
 #[cfg(test)]
 mod integration;
+mod java;
 mod logging;
+mod natives;
 mod packwiz;
 mod transfer;
 
@@ -16,7 +18,9 @@ pub use basalt_core::Endpoints;
 pub use basalt_instances::Instance;
 pub use browser::{BrowserDownload, DownloadWatch};
 pub use catalog::Metadata;
+pub use java::{JavaStatus, Runtime};
 pub use logging::Record;
+pub use natives::PreparedLibraries;
 pub use packwiz::PackPreview;
 pub use tracing::Level;
 
@@ -28,6 +32,10 @@ use std::{path::Path, rc::Rc};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Java(#[from] basalt_java::Error),
+    #[error("Unknown instance: {0}")]
+    UnknownInstance(String),
     #[error("Cannot open CurseForge or watch Downloads: {0}")]
     Browser(std::io::Error),
     #[error("CurseForge requires a browser download for {0}")]
@@ -46,6 +54,8 @@ pub enum Error {
     Content(#[from] basalt_content::Error),
     #[error("Operation cancelled.")]
     Cancelled,
+    #[error("Cannot prepare Minecraft natives: {0}")]
+    Natives(#[from] natives::NativeError),
     #[error("Cannot access Minecraft cache files: {0}")]
     CacheFile(std::io::Error),
     #[error("Cannot access Minecraft client files: {0}")]

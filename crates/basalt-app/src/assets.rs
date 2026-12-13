@@ -1,3 +1,4 @@
+use crate::natives::LibraryInputs;
 use crate::{Error, Metadata, Session, transfer::Transfer};
 use basalt_minecraft::LibraryTarget;
 use basalt_network::{Artifact, MAX_CONCURRENT_REQUESTS, Network};
@@ -86,6 +87,19 @@ impl Session {
         cancel: impl Future<Output = ()>,
         report: impl FnMut(CacheProgress),
     ) -> Result<Metadata<CacheProgress>, Error> {
+        let metadata = self.cache_libraries(id, cancel, report).await?;
+        Ok(Metadata {
+            value: metadata.value.0,
+            warnings: metadata.warnings,
+        })
+    }
+
+    pub(super) async fn cache_libraries(
+        &mut self,
+        id: &str,
+        cancel: impl Future<Output = ()>,
+        report: impl FnMut(CacheProgress),
+    ) -> Result<Metadata<(CacheProgress, LibraryInputs)>, Error> {
         tokio::pin!(cancel);
         let metadata = tokio::select! {
             biased;
@@ -107,7 +121,7 @@ impl Session {
             .fetch_objects(Cache::Libraries, objects, plan.total_bytes, cancel, report)
             .await?;
         Ok(Metadata {
-            value,
+            value: (value, LibraryInputs::new(self.root(), &plan)),
             warnings: metadata.warnings,
         })
     }
@@ -189,6 +203,10 @@ impl Session {
     }
 }
 
+pub(super) fn library_path(root: &Path, sha1: &str) -> PathBuf {
+    root.join(&sha1[..2]).join(format!("{sha1}.jar"))
+}
+
 async fn fetch_object(
     cache: &Cache,
     network: &OnceCell<Network>,
@@ -201,7 +219,7 @@ async fn fetch_object(
     let directory = root.join(&sha1[..2]);
     let destination = match cache {
         Cache::Assets => directory.join(sha1),
-        Cache::Libraries => directory.join(format!("{sha1}.jar")),
+        Cache::Libraries => library_path(root, sha1),
     };
     let partial = destination.with_extension("part");
     let spec = Artifact {

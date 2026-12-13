@@ -14,21 +14,23 @@ impl Drop for Transfer<'_> {
 }
 
 impl Transfer<'_> {
-    pub fn finish(self, outcome: Result<(), Error>) -> Result<(), Error> {
+    pub fn finish<T>(self, outcome: Result<T, Error>) -> Result<T, Error> {
         let task_id = self.id;
         match outcome {
-            Ok(()) => self.tasks.committed(task_id)?,
+            Ok(value) => {
+                self.tasks.committed(task_id)?;
+                Ok(value)
+            }
             Err(Error::Cancelled) => {
                 self.tasks.cancel(task_id)?;
                 self.tasks.rollback(task_id, || Ok(()))?;
-                return Err(Error::Cancelled);
+                Err(Error::Cancelled)
             }
             Err(error) => {
                 self.tasks.failed(task_id, error.to_string(), || Ok(()))?;
-                return Err(error);
+                Err(error)
             }
         }
-        Ok(())
     }
 }
 

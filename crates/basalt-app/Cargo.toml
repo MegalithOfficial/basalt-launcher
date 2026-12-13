@@ -9,6 +9,7 @@ publish.workspace = true
 basalt-content.workspace = true
 basalt-core.workspace = true
 basalt-instances.workspace = true
+basalt-java.workspace = true
 basalt-minecraft.workspace = true
 basalt-modpacks.workspace = true
 basalt-network.workspace = true
@@ -19,15 +20,17 @@ basalt-tasks.workspace = true
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-util = "0.7"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 basalt-platform = { workspace = true, features = ["test-support"] }
 
 rusqlite = "0.32"
-sha1 = "0.10"
-tempfile.workspace = true

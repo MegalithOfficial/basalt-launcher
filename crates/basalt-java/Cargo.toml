@@ -1,0 +1,23 @@
+[package]
+name = "basalt-java"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+basalt-core.workspace = true
+basalt-platform.workspace = true
+
+dirs = "6"
+flate2 = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-util = "0.7"
+zip.workspace = true

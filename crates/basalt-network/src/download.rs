@@ -45,9 +45,48 @@ impl Network {
         file: &mut File,
         limit: u64,
     ) -> Result<(), Error> {
+        self.fresh(url, file, limit, None, |_| {}).await
+    }
+
+    pub async fn download_java(
+        &self,
+        url: &str,
+        file: &mut File,
+        size: u64,
+        endpoints: &basalt_core::Endpoints,
+        report: impl FnMut(u64),
+    ) -> Result<(), Error> {
+        self.fresh(url, file, size, Some(endpoints), report).await
+    }
+
+    async fn fresh(
+        &self,
+        url: &str,
+        file: &mut File,
+        limit: u64,
+        java: Option<&basalt_core::Endpoints>,
+        mut report: impl FnMut(u64),
+    ) -> Result<(), Error> {
         self.retry(async |delay| {
             let _slot = self.permit().await;
             let mut response = self.client_for(url).await?.get(url).send().await?;
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(endpoints) = java
+            {
+                let target = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|location| endpoints.java_redirect(url, location))
+                    .ok_or(Error::Status(response.status()))?;
+                drop(response);
+                response = self
+                    .client_for(target.as_str())
+                    .await?
+                    .get(target)
+                    .send()
+                    .await?;
+            }
             if response.status() != StatusCode::OK {
                 *delay = response
                     .headers()
@@ -66,8 +105,12 @@ impl Network {
                     .checked_sub(chunk.len() as u64)
                     .ok_or(Error::FileTooLarge(limit))?;
                 file.write_all(&chunk).await?;
+                report(limit - remaining);
             }
             file.flush().await?;
+            if java.is_some() && remaining != 0 {
+                return Err(Error::Integrity);
+            }
             Ok(())
         })
         .await
