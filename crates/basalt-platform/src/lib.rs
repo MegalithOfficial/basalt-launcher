@@ -79,7 +79,15 @@ pub fn check_local_path(path: &Path) -> io::Result<()> {
 /// Keep the lock alive until the desktop process closes.
 pub struct Profile {
     root: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // A concurrent fork may hold a duplicate until exec. Release ownership
+        // when this session ends even if another descriptor is still open.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Profile {
@@ -105,7 +113,7 @@ impl Profile {
             .truncate(false)
             .open(path)?;
         match lock.try_lock() {
-            Ok(()) => Ok(Self { root, _lock: lock }),
+            Ok(()) => Ok(Self { root, lock }),
             Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Basalt Dev is already running",
@@ -134,6 +142,20 @@ mod tests {
     #[test]
     fn native_builds_use_the_development_identity() {
         assert_eq!(APP_ID, "com.megalithofficial.basalt-launcher.dev");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_descriptor_does_not_extend_a_closed_sessions_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(APP_ID);
+        let first = Profile::open_at(root.clone()).unwrap();
+        let inherited = first.lock.try_clone().unwrap();
+        drop(first);
+        let second = Profile::open_at(root.clone()).unwrap();
+        drop(inherited);
+        assert!(matches!(Profile::open_at(root), Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        drop(second);
     }
 
     #[test]
