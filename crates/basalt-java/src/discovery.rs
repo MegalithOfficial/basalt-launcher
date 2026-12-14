@@ -19,14 +19,21 @@ pub(super) async fn probe(path: &Path) -> io::Result<Option<u32>> {
     command
         .kill_on_drop(true)
         .arg("-version")
-        .env_remove("JAVA_TOOL_OPTIONS")
-        .env_remove("JDK_JAVA_OPTIONS")
-        .env_remove("_JAVA_OPTIONS")
+        // Probes also execute binaries found outside the managed runtime directory.
+        // Do not pass provider tokens, proxy credentials or JVM injection options.
+        .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped());
     #[cfg(windows)]
-    command.creation_flags(0x08000000);
+    {
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command.creation_flags(0x08000000);
+    }
     if let Some(parent) = path.parent() {
         command.current_dir(parent);
     }
@@ -195,6 +202,25 @@ pub fn select(runtimes: &[Runtime], required: u32) -> Option<&Runtime> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn version_probe_does_not_inherit_the_launchers_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let java = dir.path().join("java");
+        // Cargo sets CARGO_MANIFEST_DIR for the test process.
+        assert!(env::var_os("CARGO_MANIFEST_DIR").is_some());
+        fs::write(
+            &java,
+            r#"#!/bin/sh
+test -z "$CARGO_MANIFEST_DIR" || exit 1
+echo 'openjdk version "21.0.1"' >&2
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(probe(&java).await.unwrap(), Some(21));
+    }
 
     #[test]
     fn managed_symlink_is_not_a_valid_candidate() {

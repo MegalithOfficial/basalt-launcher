@@ -103,24 +103,48 @@ impl Session {
 
     pub async fn assets(&self, id: &str, offline: bool) -> Result<Metadata<AssetPlan>, Error> {
         let version = self.version(id, offline).await?;
-        let index = version.value.asset_index()?;
-        let key = format!("mojang/assets/{}", index.sha1());
+        let result = self.asset_snapshot(&version.value, offline).await?;
         let mut warnings = version.warnings;
+        warnings.extend(result.warnings);
+        Ok(Metadata {
+            value: result.value.0,
+            warnings,
+        })
+    }
+
+    pub(super) async fn asset_snapshot(
+        &self,
+        version: &Version,
+        offline: bool,
+    ) -> Result<Metadata<(AssetPlan, Vec<u8>)>, Error> {
+        let index = version.asset_index()?;
+        let key = format!("mojang/assets/{}", index.sha1());
+        let mut warnings = Vec::new();
         if let Some(bytes) = self.storage.metadata(&key)? {
             match index.verify(&bytes) {
-                Ok(value) => return Ok(Metadata { value, warnings }),
+                Ok(value) => {
+                    return Ok(Metadata {
+                        value: (value, bytes),
+                        warnings,
+                    });
+                }
                 Err(error) if offline => return Err(error.into()),
                 Err(_) => warnings.push("Replacing invalid local asset index.".into()),
             }
         } else if offline {
-            return Err(Error::NotCached(format!("Minecraft {id} asset index")));
+            return Err(Error::NotCached(format!(
+                "Minecraft {} asset index",
+                version.id
+            )));
         }
         let bytes = self.fetch(index.url(), 45).await?;
         let mut result = Metadata {
-            value: index.verify(&bytes)?,
+            value: (index.verify(&bytes)?, bytes),
             warnings,
         };
-        result.cache(self, &key, &bytes);
+        if let Err(e) = self.storage.cache_metadata(&key, &result.value.1) {
+            result.warn(format!("Could not save asset index for offline use ({e})."));
+        }
         Ok(result)
     }
 

@@ -117,6 +117,14 @@ enum Command {
     },
     /// Show requested versions, installation state and memory without network access.
     InstanceStatus { id: String },
+    /// Verify and repair a vanilla instance, or preview missing files.
+    InstallInstance {
+        id: String,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Change only the supplied fields. Empty notes clear the saved text.
     EditInstance {
         id: String,
@@ -447,6 +455,51 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 reset_memory,
             };
             print_instance(&mut out, session.edit_instance(&id, edit, offline).await?)?;
+            return Ok(());
+        }
+        Some(Command::InstallInstance {
+            id,
+            offline,
+            dry_run,
+        }) => {
+            let cancel = interrupt();
+            tokio::pin!(cancel);
+            let plan = tokio::select! {
+                _ = &mut cancel => return Err(basalt_app::Error::Cancelled.into()),
+                result = session.plan_install(&id,offline) => result?,
+            };
+            for warning in plan.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            if dry_run {
+                let preview = tokio::select! {
+                    _ = &mut cancel => return Err(basalt_app::Error::Cancelled.into()),
+                    result = plan.value.preview() => result?,
+                };
+                writeln!(
+                    out,
+                    "{} cache files, {} missing or invalid ({} bytes), {} bytes of resource copies, {} bytes of index writes",
+                    preview.files,
+                    preview.missing.len(),
+                    preview.missing_bytes,
+                    preview.copy_bytes,
+                    preview.index_bytes
+                )?;
+                for path in preview.missing {
+                    writeln!(out, "{}", path.display())?;
+                }
+            } else {
+                let p = session
+                    .install_instance(plan.value, cancel, report_cache)
+                    .await?;
+                writeln!(
+                    out,
+                    "{} verified files, {} bytes reused, {} bytes fetched",
+                    p.verified,
+                    p.reused_bytes,
+                    p.verified_bytes - p.reused_bytes
+                )?;
+            }
             return Ok(());
         }
         Some(Command::InstanceStatus { id }) => {

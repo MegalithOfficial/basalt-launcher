@@ -5,6 +5,7 @@ mod browser;
 mod bulk;
 mod catalog;
 mod client;
+mod install;
 mod instances;
 #[cfg(test)]
 mod integration;
@@ -19,6 +20,7 @@ pub use basalt_core::Endpoints;
 pub use basalt_instances::Instance;
 pub use browser::{BrowserDownload, DownloadWatch};
 pub use catalog::Metadata;
+pub use install::{InstallPlan, InstallPreview};
 pub use instances::{Installation, InstanceEdit, InstanceStatus, Loader, PackwizState};
 pub use java::{JavaStatus, Runtime};
 pub use logging::Record;
@@ -38,6 +40,10 @@ pub enum Error {
     Java(#[from] basalt_java::Error),
     #[error("Unknown instance: {0}")]
     UnknownInstance(String),
+    #[error("Only vanilla instances can be installed until loader support is available")]
+    UnsupportedLoader,
+    #[error("Instance changed or its game directory is missing. Rebuild the installation plan.")]
+    InvalidInstallPlan,
     #[error("Invalid loader or missing loader version")]
     InvalidLoader,
     #[error("Instance {0} has no Minecraft version")]

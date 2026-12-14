@@ -745,3 +745,4 @@ async fn java_choice_survives_failed_replacement_and_falls_back_without_overwrit
     );
     assert!(session.network.get().is_none());
 }
+mod install;

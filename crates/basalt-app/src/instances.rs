@@ -7,6 +7,19 @@ pub(super) const IMPORT: &str = "packwiz-import";
 const CREATE: &str = "instance-create";
 
 pub(super) fn recover(root: &Path, tasks: &mut basalt_tasks::Tasks) {
+    // Installation publishes only verified cache files and an atomic descriptor.
+    // Any incomplete transfer is safe to recheck on the next install.
+    let installs: Vec<_> = tasks
+        .interrupted()
+        .iter()
+        .filter(|op| op.kind == "minecraft-install")
+        .map(|op| op.id)
+        .collect();
+    for id in installs {
+        if let Err(error) = tasks.recover(id, |_| Ok(())) {
+            tracing::warn!(id, %error, "Instance install recovery still pending");
+        }
+    }
     let pending: Vec<_> = tasks
         .interrupted()
         .iter()

@@ -111,6 +111,9 @@ pub struct Version {
     pub main_class: String,
     java_version: Option<Java>,
     downloads: Option<Downloads>,
+    logging: Option<Logging>,
+    #[serde(skip)]
+    source: Vec<u8>,
     asset_index: Option<AssetIndex>,
     libraries: Option<Vec<libraries::Library>>,
 }
@@ -127,6 +130,17 @@ struct Downloads {
 }
 
 #[derive(Debug, Deserialize)]
+struct Logging {
+    client: Option<ClientLogging>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClientLogging {
+    pub argument: String,
+    pub file: ClientJar,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ClientJar {
     pub sha1: String,
     pub size: u64,
@@ -134,6 +148,14 @@ pub struct ClientJar {
 }
 
 impl Version {
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    pub fn logging(&self) -> Option<&ClientLogging> {
+        self.logging.as_ref()?.client.as_ref()
+    }
+
     pub fn client(&self) -> Result<&ClientJar, Error> {
         let client = self
             .downloads
@@ -156,11 +178,39 @@ impl Entry {
     }
 
     pub fn verify(&self, bytes: &[u8], endpoints: &Endpoints) -> Result<Version, Error> {
-        if !format!("{:x}", Sha1::digest(bytes)).eq_ignore_ascii_case(&self.sha1) {
+        Version::verify_snapshot(&self.id, &self.sha1, bytes, endpoints)
+    }
+}
+
+impl Version {
+    pub fn verify_snapshot(
+        id: &str,
+        digest: &str,
+        bytes: &[u8],
+        endpoints: &Endpoints,
+    ) -> Result<Self, Error> {
+        if !format!("{:x}", Sha1::digest(bytes)).eq_ignore_ascii_case(digest) {
             return Err(Error::Checksum);
         }
         let mut version: Version = serde_json::from_slice(bytes)?;
-        if let Some(client) = version.downloads.as_mut().and_then(|d| d.client.as_mut()) {
+        version.source = bytes.to_vec();
+        let logging = version
+            .logging
+            .as_mut()
+            .and_then(|logging| logging.client.as_mut());
+        if logging
+            .as_ref()
+            .is_some_and(|log| log.argument != "-Dlog4j.configurationFile=${path}")
+        {
+            return Err(Error::Version);
+        }
+        for client in version
+            .downloads
+            .as_mut()
+            .and_then(|d| d.client.as_mut())
+            .into_iter()
+            .chain(logging.map(|log| &mut log.file))
+        {
             client.sha1.make_ascii_lowercase();
             if client.size == 0 || !valid_sha1(&client.sha1) {
                 return Err(Error::Version);
@@ -173,7 +223,7 @@ impl Entry {
         if let Some(index) = &mut version.asset_index {
             index.validate(endpoints)?;
         }
-        if version.id != self.id
+        if version.id != id
             || version.main_class.trim().is_empty()
             || version.main_class.contains(char::is_control)
             || version.java_major() == 0
