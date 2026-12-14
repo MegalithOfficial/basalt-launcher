@@ -6,11 +6,18 @@ mod bulk;
 mod catalog;
 mod client;
 mod install;
+mod installer;
+pub use basalt_minecraft::installer::{Installer, Side as InstallerSide};
 mod instances;
 #[cfg(test)]
 mod integration;
 mod java;
+mod loaders;
+pub use loaders::MavenPolicy;
 mod logging;
+pub use basalt_minecraft::loaders::{
+    Catalog as LoaderCatalog, Channel as LoaderChannel, LoaderKind, Release as LoaderRelease,
+};
 mod natives;
 mod packwiz;
 mod transfer;
@@ -36,12 +43,24 @@ use std::{path::Path, rc::Rc};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Invalid installer archive or installer checksum")]
+    InstallerArchive,
+    #[error("Installer sandbox unavailable: {0}")]
+    Sandbox(String),
+    #[error("Installer processor failed: {0}")]
+    Processor(String),
     #[error(transparent)]
     Java(#[from] basalt_java::Error),
     #[error("Unknown instance: {0}")]
     UnknownInstance(String),
-    #[error("Only vanilla instances can be installed until loader support is available")]
+    #[error("This loader installation is not supported yet")]
     UnsupportedLoader,
+    #[error(
+        "No Maven checksum for {0}. Use --allow-missing-maven-checksum for this installation only if you trust the source."
+    )]
+    MissingChecksum(String),
+    #[error("Invalid Maven checksum or file size for {0}")]
+    InvalidChecksum(String),
     #[error("Instance changed or its game directory is missing. Rebuild the installation plan.")]
     InvalidInstallPlan,
     #[error("Invalid loader or missing loader version")]
@@ -161,7 +180,7 @@ pub fn parse_level(input: &str) -> Result<Level, Error> {
 
 pub struct Session {
     endpoints: Endpoints,
-    network: tokio::sync::OnceCell<basalt_network::Network>,
+    network: Rc<tokio::sync::OnceCell<basalt_network::Network>>,
     logging: logging::Logs,
     tasks: Tasks,
     storage: Rc<Storage>,
@@ -235,7 +254,7 @@ impl Session {
         );
         Ok(Self {
             endpoints,
-            network: tokio::sync::OnceCell::new(),
+            network: Rc::default(),
             logging,
             tasks,
             storage,

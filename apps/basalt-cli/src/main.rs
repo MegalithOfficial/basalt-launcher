@@ -18,6 +18,22 @@ struct Cli {
 #[derive(clap::Args)]
 struct UrlOptions {
     #[arg(long)]
+    fabric_meta: Option<String>,
+    #[arg(long)]
+    quilt_meta: Option<String>,
+    #[arg(long)]
+    forge_maven: Option<String>,
+    #[arg(long)]
+    neoforge_maven: Option<String>,
+    #[arg(long)]
+    fabric_maven: Option<String>,
+    #[arg(long)]
+    quilt_maven: Option<String>,
+    #[arg(long)]
+    forge_promotions: Option<String>,
+    #[arg(long)]
+    neoforge_versions: Option<String>,
+    #[arg(long)]
     manifest: Option<String>,
     #[arg(long)]
     metadata: Option<String>,
@@ -68,6 +84,25 @@ impl LoaderOptions {
 enum Command {
     /// Show or update service URLs. Omitted options keep their saved values.
     Urls(Box<UrlOptions>),
+    /// Validate a Forge or NeoForge installer without executing its Java code.
+    InspectInstaller {
+        #[arg(value_parser=["forge","neoforge"])]
+        loader: String,
+        minecraft: String,
+        version: String,
+        #[arg(long)]
+        server: bool,
+        #[arg(long)]
+        offline: bool,
+    },
+    /// List compatible loaders. Omit loader names to query all four providers.
+    LoaderVersions {
+        minecraft: String,
+        #[arg(value_parser = ["fabric","quilt","forge","neoforge"])]
+        loaders: Vec<String>,
+        #[arg(long)]
+        offline: bool,
+    },
     /// Inspect a local or remote pack.toml without installing it.
     Packwiz { source: String },
     /// Import packwiz client files into a new development instance.
@@ -117,13 +152,16 @@ enum Command {
     },
     /// Show requested versions, installation state and memory without network access.
     InstanceStatus { id: String },
-    /// Verify and repair a vanilla instance, or preview missing files.
+    /// Verify and repair a Vanilla, Fabric or Quilt instance, or preview missing files.
     InstallInstance {
         id: String,
         #[arg(long)]
         offline: bool,
         #[arg(long)]
         dry_run: bool,
+        /// Allow Maven files with no published checksum for this installation only.
+        #[arg(long, conflicts_with = "offline")]
+        allow_missing_maven_checksum: bool,
     },
     /// Change only the supplied fields. Empty notes clear the saved text.
     EditInstance {
@@ -292,8 +330,96 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             return Ok(());
         }
+        Some(Command::InspectInstaller {
+            loader,
+            minecraft,
+            version,
+            server,
+            offline,
+        }) => {
+            let side = if server {
+                basalt_app::InstallerSide::Server
+            } else {
+                basalt_app::InstallerSide::Client
+            };
+            let plan = tokio::select! {
+                _ = interrupt()=> return Err(basalt_app::Error::Cancelled.into()),
+                plan=session.inspect_installer(loader.parse()?, &minecraft,&version,side,offline)=>plan?,
+            };
+            writeln!(
+                out,
+                "{} ({:?}) {} dependencies, {} processors",
+                plan.id,
+                side,
+                plan.dependencies.len(),
+                plan.processors.len()
+            )?;
+            for step in plan.processors {
+                writeln!(out, "{}\t{}", step.jar, step.args.join(" "))?;
+            }
+            if let Some(output) = plan.patched {
+                writeln!(
+                    out,
+                    "{}\t{}",
+                    output,
+                    plan.patched_sha1
+                        .as_deref()
+                        .unwrap_or("no published checksum")
+                )?;
+            }
+            return Ok(());
+        }
+        Some(Command::LoaderVersions {
+            minecraft,
+            loaders,
+            offline,
+        }) => {
+            let kinds = loaders
+                .iter()
+                .map(|s| s.parse::<basalt_app::LoaderKind>())
+                .collect::<Result<Vec<_>, _>>()?;
+            let results = session.loader_versions(&minecraft, &kinds, offline).await;
+            let mut failure = None;
+            for (kind, result) in results {
+                let result = match result {
+                    Ok(list) => list,
+                    Err(e) => {
+                        eprintln!("{}: {e}", kind.name());
+                        failure = Some(e);
+                        continue;
+                    }
+                };
+                for warning in result.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                let list = result.value;
+                writeln!(
+                    out,
+                    "{} {} ({} entries) {}",
+                    list.kind.name(),
+                    list.minecraft,
+                    list.versions.len(),
+                    list.source
+                )?;
+                for row in list.versions {
+                    writeln!(out, "{}\t{:?}", row.version, row.channel)?;
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error.into());
+            }
+            return Ok(());
+        }
         Some(Command::Urls(options)) => {
             let UrlOptions {
+                fabric_meta,
+                quilt_meta,
+                forge_maven,
+                neoforge_maven,
+                fabric_maven,
+                quilt_maven,
+                forge_promotions,
+                neoforge_versions,
                 manifest,
                 metadata,
                 client,
@@ -317,6 +443,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let mut save = reset;
             for (field, value) in [
+                (&mut urls.fabric_meta, fabric_meta),
+                (&mut urls.quilt_meta, quilt_meta),
+                (&mut urls.forge_maven, forge_maven),
+                (&mut urls.neoforge_maven, neoforge_maven),
+                (&mut urls.fabric_maven, fabric_maven),
+                (&mut urls.quilt_maven, quilt_maven),
+                (&mut urls.forge_promotions, forge_promotions),
+                (&mut urls.neoforge_versions, neoforge_versions),
                 (&mut urls.manifest, manifest),
                 (&mut urls.metadata, metadata),
                 (&mut urls.client, client),
@@ -341,6 +475,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             writeln!(out, "Service\tCurrent\tDefault")?;
             for (key, current, default) in [
+                ("fabric-meta", urls.fabric_meta, defaults.fabric_meta),
+                ("quilt-meta", urls.quilt_meta, defaults.quilt_meta),
+                ("forge-maven", urls.forge_maven, defaults.forge_maven),
+                (
+                    "neoforge-maven",
+                    urls.neoforge_maven,
+                    defaults.neoforge_maven,
+                ),
+                ("fabric-maven", urls.fabric_maven, defaults.fabric_maven),
+                ("quilt-maven", urls.quilt_maven, defaults.quilt_maven),
+                (
+                    "forge-promotions",
+                    urls.forge_promotions,
+                    defaults.forge_promotions,
+                ),
+                (
+                    "neoforge-versions",
+                    urls.neoforge_versions,
+                    defaults.neoforge_versions,
+                ),
                 ("manifest", urls.manifest, defaults.manifest),
                 ("metadata", urls.metadata, defaults.metadata),
                 ("client", urls.client, defaults.client),
@@ -461,12 +615,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             id,
             offline,
             dry_run,
+            allow_missing_maven_checksum,
         }) => {
             let cancel = interrupt();
             tokio::pin!(cancel);
             let plan = tokio::select! {
                 _ = &mut cancel => return Err(basalt_app::Error::Cancelled.into()),
-                result = session.plan_install(&id,offline) => result?,
+                result = session.plan_install_with_policy(&id,offline, if allow_missing_maven_checksum {basalt_app::MavenPolicy::AllowMissingOnce} else {basalt_app::MavenPolicy::RequireChecksum}) => result?,
             };
             for warning in plan.warnings {
                 eprintln!("Warning: {warning}");
@@ -485,6 +640,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     preview.copy_bytes,
                     preview.index_bytes
                 )?;
+                if preview.unverified_bytes > 0 {
+                    writeln!(
+                        out,
+                        "{} bytes of unverified private downloads",
+                        preview.unverified_bytes
+                    )?;
+                }
                 for path in preview.missing {
                     writeln!(out, "{}", path.display())?;
                 }
@@ -499,6 +661,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     p.reused_bytes,
                     p.verified_bytes - p.reused_bytes
                 )?;
+                if p.unverified_bytes > 0 {
+                    writeln!(
+                        out,
+                        "{} additional unverified bytes fetched privately",
+                        p.unverified_bytes
+                    )?;
+                }
             }
             return Ok(());
         }

@@ -21,6 +21,8 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_metadata_sha1: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_loader_sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_versions: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -213,6 +215,7 @@ impl Import {
                 created_at,
                 launch_version: None,
                 installed_metadata_sha1: None,
+                installed_loader_sha1: None,
                 installed_versions: None,
                 notes: None,
                 min_memory_mb: None,

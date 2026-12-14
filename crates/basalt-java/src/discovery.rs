@@ -17,14 +17,9 @@ pub struct Runtime {
 pub(super) async fn probe(path: &Path) -> io::Result<Option<u32>> {
     let mut command = Command::new(path);
     command
-        .kill_on_drop(true)
-        .arg("-version")
         // Probes also execute binaries found outside the managed runtime directory.
         // Do not pass provider tokens, proxy credentials or JVM injection options.
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped());
+        .env_clear();
     #[cfg(windows)]
     {
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -37,7 +32,17 @@ pub(super) async fn probe(path: &Path) -> io::Result<Option<u32>> {
     if let Some(parent) = path.parent() {
         command.current_dir(parent);
     }
-    let mut child = command.spawn()?;
+    probe_command(command).await
+}
+
+async fn probe_command(mut command: Command) -> io::Result<Option<u32>> {
+    let mut child = command
+        .kill_on_drop(true)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
     let mut stderr = child.stderr.take().unwrap().take(65536);
     let mut stdout = child.stdout.take().unwrap().take(65536);
     let mut err = Vec::new();
@@ -160,6 +165,16 @@ fn candidates(managed: &Path) -> Vec<PathBuf> {
 }
 
 pub async fn discover(profile: &Path) -> Result<Vec<Runtime>, crate::Error> {
+    discover_with(profile, false).await
+}
+
+/// Never execute a processor runtime outside its installation sandbox, even
+/// when only checking the Java major.
+pub async fn discover_installer(profile: &Path) -> Result<Vec<Runtime>, crate::Error> {
+    discover_with(profile, true).await
+}
+
+async fn discover_with(profile: &Path, isolated: bool) -> Result<Vec<Runtime>, crate::Error> {
     let managed = profile.join("runtimes");
     basalt_platform::check_local_path(&managed)?;
     let mut paths = tokio::task::spawn_blocking(move || candidates(&managed))
@@ -174,7 +189,16 @@ pub async fn discover(profile: &Path) -> Result<Vec<Runtime>, crate::Error> {
                 break;
             };
             workers.spawn(async move {
-                let major = probe(&path).await.ok()??;
+                let major = if isolated {
+                    let input = tempfile::tempdir().ok()?;
+                    let output = tempfile::tempdir().ok()?;
+                    let command =
+                        basalt_platform::installer::command(&path, input.path(), output.path())
+                            .ok()?;
+                    probe_command(Command::from(command)).await.ok()??
+                } else {
+                    probe(&path).await.ok()??
+                };
                 Some((index, Runtime { path, major }))
             });
         }

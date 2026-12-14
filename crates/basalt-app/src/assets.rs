@@ -9,6 +9,7 @@ use tokio::{fs::File, io::AsyncWriteExt, sync::OnceCell};
 
 pub(super) struct Object<'a> {
     pub cache: Cache,
+    pub checksums: Vec<&'a basalt_minecraft::loaders::MavenLibrary>,
     pub sha1: &'a str,
     pub size: u64,
     pub url: String,
@@ -20,15 +21,24 @@ pub(super) enum Cache {
     Libraries,
     Client,
     Logging,
+    Mappings,
 }
 
 impl Object<'_> {
+    pub fn verify_extra(&self, path: &Path) -> Result<(), Error> {
+        for lib in &self.checksums {
+            crate::InstallPlan::verify_sha2(lib, path)?;
+        }
+        Ok(())
+    }
+
     pub fn path(&self, root: &Path) -> PathBuf {
         let hash = self.sha1;
         match self.cache {
             Cache::Assets => root.join("assets/objects").join(&hash[..2]).join(hash),
             Cache::Libraries => library_path(&root.join("libraries"), hash),
             Cache::Client => root.join("clients").join(format!("{hash}.jar")),
+            Cache::Mappings => root.join("mappings").join(format!("{hash}.txt")),
             Cache::Logging => root.join("log_configs").join(format!("{hash}.xml")),
         }
     }
@@ -74,6 +84,7 @@ pub struct CacheProgress {
     pub reused: usize,
     pub total: usize,
     pub reused_bytes: u64,
+    pub unverified_bytes: u64,
     pub verified_bytes: u64,
     pub total_bytes: u64,
 }
@@ -96,6 +107,7 @@ impl Session {
         let plan = metadata.value;
         let endpoints = self.endpoints.clone();
         let objects = plan.objects.iter().map(|object| Object {
+            checksums: vec![],
             cache: Cache::Assets,
             sha1: object.sha1(),
             size: object.size,
@@ -148,6 +160,7 @@ impl Session {
             version: version.as_deref(),
         })?;
         let objects = plan.files.values().map(|file| Object {
+            checksums: vec![],
             cache: Cache::Libraries,
             sha1: &file.sha1,
             size: file.size,
@@ -210,7 +223,7 @@ impl Session {
             while workers.len() < MAX_CONCURRENT_REQUESTS {
                 let Some(object) = queue.next() else { break };
                 workers.push(fetch_object(
-                    (!offline).then_some(&self.network),
+                    (!offline).then_some(self.network.as_ref()),
                     &root,
                     object,
                     stop.cancelled(),
@@ -282,6 +295,7 @@ async fn fetch_object(
         match File::open(&destination).await {
             Ok(mut file) => {
                 if spec.matches(&mut file).await? {
+                    object.verify_extra(&destination)?;
                     return Ok(None);
                 }
             }
@@ -297,6 +311,7 @@ async fn fetch_object(
             .await
             .map_err(Error::CacheFile)?;
         if spec.matches(&mut file).await? {
+            object.verify_extra(&partial)?;
             file.sync_all().await.map_err(Error::CacheFile)?;
             drop(file);
             std::fs::rename(&partial, &destination).map_err(Error::CacheFile)?;
@@ -325,6 +340,7 @@ async fn fetch_object(
         return Err(error);
     }
     drop(file);
+    object.verify_extra(&partial)?;
     std::fs::rename(partial, destination).map_err(Error::CacheFile)?;
     Ok((spec.size, reused))
 }

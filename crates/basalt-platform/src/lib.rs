@@ -1,5 +1,6 @@
 //! Process identity and local data for the native development builds.
 
+pub mod installer;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};

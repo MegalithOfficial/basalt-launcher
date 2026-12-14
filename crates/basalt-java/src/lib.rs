@@ -4,7 +4,7 @@ mod discovery;
 pub use archive::Staging;
 use basalt_core::{Endpoints, Url};
 use basalt_platform::check_local_path;
-pub use discovery::{Runtime, discover, select};
+pub use discovery::{Runtime, discover, discover_installer, select};
 use serde::Deserialize;
 use std::{
     fs, io,

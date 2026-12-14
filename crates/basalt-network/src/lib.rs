@@ -116,6 +116,30 @@ impl Network {
             .await
     }
 
+    /// Maven profiles sometimes omit artifact lengths. Inspect headers without
+    /// downloading a JAR during a dry run.
+    pub async fn artifact_size(&self, url: &str) -> Result<u64, Error> {
+        self.retry(async |delay| {
+            let _slot = self.permit().await;
+            let response = self.client_for(url).await?.head(url).send().await?;
+            if response.status() != StatusCode::OK {
+                *delay = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(retry_after);
+                return Err(Error::Status(response.status()));
+            }
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .filter(|n| *n > 0)
+                .ok_or(Error::Range)
+        })
+        .await
+    }
+
     async fn retry<T>(
         &self,
         mut operation: impl AsyncFnMut(&mut Option<Duration>) -> Result<T, Error>,

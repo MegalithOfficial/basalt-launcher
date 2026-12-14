@@ -109,7 +109,19 @@ impl Session {
             value: required,
             mut warnings,
         } = self.java_requirement(version, instance, offline).await?;
-        let found = self.list_java().await?;
+        let mut result = self.java_for_major(instance, required, self.list_java().await?)?;
+        warnings.append(&mut result.warnings);
+        result.warnings = warnings;
+        Ok(result)
+    }
+
+    pub(super) fn java_for_major(
+        &self,
+        instance: Option<&str>,
+        required: u32,
+        found: Vec<Runtime>,
+    ) -> Result<Metadata<JavaStatus>, Error> {
+        let mut warnings = Vec::new();
         let mut selected = None;
         for scope in instance.map(Some).into_iter().chain([None]) {
             let path = match self.java_pin(scope) {
