@@ -1,7 +1,9 @@
 //! Mojang metadata validation. No network, database or window dependencies.
 
 mod assets;
+pub mod installer;
 mod libraries;
+pub mod loaders;
 pub use assets::{AssetIndex, AssetObject, AssetPlan};
 pub use libraries::{LibraryFile, LibraryPlan, LibraryTarget};
 
@@ -13,6 +15,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Invalid loader metadata or version")]
+    Loader,
     #[error("Malformed Minecraft metadata: {0}")]
     Json(#[from] serde_json::Error),
     #[error("The version list has missing, duplicate or invalid entries")]
@@ -127,6 +131,7 @@ struct Java {
 #[derive(Debug, Deserialize)]
 struct Downloads {
     client: Option<ClientJar>,
+    client_mappings: Option<ClientJar>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +168,13 @@ impl Version {
             .and_then(|d| d.client.as_ref())
             .ok_or(Error::Version)?;
         Ok(client)
+    }
+
+    pub fn client_mappings(&self) -> Result<&ClientJar, Error> {
+        self.downloads
+            .as_ref()
+            .and_then(|d| d.client_mappings.as_ref())
+            .ok_or(Error::Version)
     }
 
     pub fn java_major(&self) -> u32 {
@@ -207,8 +219,8 @@ impl Version {
         for client in version
             .downloads
             .as_mut()
-            .and_then(|d| d.client.as_mut())
             .into_iter()
+            .flat_map(|d| d.client.iter_mut().chain(d.client_mappings.iter_mut()))
             .chain(logging.map(|log| &mut log.file))
         {
             client.sha1.make_ascii_lowercase();

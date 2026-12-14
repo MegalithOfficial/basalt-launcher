@@ -167,7 +167,26 @@ impl<'a> LibraryPlan<'a> {
 }
 
 impl Version {
-    pub fn libraries(&self, mut target: LibraryTarget<'_>) -> Result<LibraryPlan<'_>, Error> {
+    pub fn libraries(&self, target: LibraryTarget<'_>) -> Result<LibraryPlan<'_>, Error> {
+        self.parent_libraries(target, None)
+    }
+
+    /// Loader artifacts precede vanilla on the classpath. Keep native classifiers
+    /// even if the loader replaces the ordinary artifact of the same library.
+    pub fn parent_libraries(
+        &self,
+        mut target: LibraryTarget<'_>,
+        profile: Option<&crate::loaders::Profile>,
+    ) -> Result<LibraryPlan<'_>, Error> {
+        let mut overrides = std::collections::HashSet::new();
+        if let Some(profile) = profile {
+            if profile.inherits_from != self.id {
+                return Err(Error::Loader);
+            }
+            for lib in &profile.libraries {
+                overrides.insert(crate::loaders::identity(&lib.name)?);
+            }
+        }
         if target.os == "macos" {
             target.os = "osx";
         }
@@ -185,7 +204,10 @@ impl Version {
                 .as_ref()
                 .ok_or_else(|| library.invalid())?;
             // Modern LWJGL native JARs are ordinary classpath entries.
-            if let Some(file) = &downloads.artifact {
+            if let Some(file) = &downloads.artifact
+                && (overrides.is_empty()
+                    || !overrides.contains(&crate::loaders::identity(&library.name)?))
+            {
                 plan.include(file)?;
                 plan.classpath.push(file);
             }

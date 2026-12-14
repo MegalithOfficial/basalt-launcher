@@ -3,6 +3,16 @@
 use serde::{Deserialize, Serialize};
 pub use url::Url;
 
+const FORGE_MAVEN: &str = "https://maven.minecraftforge.net/";
+const NEOFORGE_MAVEN: &str = "https://maven.neoforged.net/releases/";
+const FABRIC_META: &str = "https://meta.fabricmc.net/v2/versions/loader/";
+const QUILT_META: &str = "https://meta.quiltmc.org/v3/versions/loader/";
+const FABRIC_MAVEN: &str = "https://maven.fabricmc.net/";
+const QUILT_MAVEN: &str = "https://maven.quiltmc.org/repository/release/";
+const FORGE_PROMOTIONS: &str =
+    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+const NEOFORGE_VERSIONS: &str =
+    "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
 const METADATA: &str = "https://piston-meta.mojang.com/";
 const CURSEFORGE_WEB: &str = "https://www.curseforge.com/";
 const CURSEFORGE: &str = "https://api.curseforge.com/v1/";
@@ -19,6 +29,14 @@ const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Endpoints {
+    pub fabric_meta: Url,
+    pub quilt_meta: Url,
+    pub forge_maven: Url,
+    pub neoforge_maven: Url,
+    pub fabric_maven: Url,
+    pub quilt_maven: Url,
+    pub forge_promotions: Url,
+    pub neoforge_versions: Url,
     pub manifest: Url,
     pub metadata: Url,
     pub adoptium: Url,
@@ -39,6 +57,14 @@ impl Default for Endpoints {
         Self {
             modrinth_cdn: Url::parse(MODRINTH_CDN).unwrap(),
             curseforge_cdn: Url::parse(CURSEFORGE_CDN).unwrap(),
+            fabric_meta: Url::parse(FABRIC_META).unwrap(),
+            quilt_meta: Url::parse(QUILT_META).unwrap(),
+            forge_maven: Url::parse(FORGE_MAVEN).unwrap(),
+            neoforge_maven: Url::parse(NEOFORGE_MAVEN).unwrap(),
+            fabric_maven: Url::parse(FABRIC_MAVEN).unwrap(),
+            quilt_maven: Url::parse(QUILT_MAVEN).unwrap(),
+            forge_promotions: Url::parse(FORGE_PROMOTIONS).unwrap(),
+            neoforge_versions: Url::parse(NEOFORGE_VERSIONS).unwrap(),
             manifest: Url::parse(MANIFEST).unwrap(),
             metadata: Url::parse(METADATA).unwrap(),
             adoptium: Url::parse(ADOPTIUM).unwrap(),
@@ -98,13 +124,25 @@ fn route(raw: &str, base: &Url, default: &str, legacy: &str) -> Option<String> {
     Some(if base.as_str() == default {
         url.into()
     } else {
-        append(base, url.path()).into()
+        append(
+            base,
+            url.as_str().strip_prefix(default).unwrap_or(url.path()),
+        )
+        .into()
     })
 }
 
 impl Endpoints {
     pub fn validate(&self) -> Result<(), InvalidEndpoint> {
         for (key, url) in [
+            ("fabric-meta", &self.fabric_meta),
+            ("quilt-meta", &self.quilt_meta),
+            ("forge-maven", &self.forge_maven),
+            ("neoforge-maven", &self.neoforge_maven),
+            ("fabric-maven", &self.fabric_maven),
+            ("quilt-maven", &self.quilt_maven),
+            ("forge-promotions", &self.forge_promotions),
+            ("neoforge-versions", &self.neoforge_versions),
             ("manifest", &self.manifest),
             ("metadata", &self.metadata),
             ("adoptium", &self.adoptium),
@@ -198,6 +236,31 @@ impl Endpoints {
             && url.password().is_none()
             && url.fragment().is_none())
         .then_some(url)
+    }
+
+    pub fn loader_repository(&self, raw: &str) -> Option<&Url> {
+        let url = Url::parse(raw).ok()?;
+        if !safe(&url) {
+            return None;
+        }
+        [
+            (FABRIC_MAVEN, &self.fabric_maven),
+            (QUILT_MAVEN, &self.quilt_maven),
+            (LIBRARIES, &self.libraries),
+        ]
+        .into_iter()
+        .find_map(|(official, configured)| {
+            let value = url.as_str().trim_end_matches('/');
+            (value == official.trim_end_matches('/')
+                || value == configured.as_str().trim_end_matches('/'))
+            .then_some(configured)
+        })
+    }
+
+    pub fn installer_dependency(&self, raw: &str) -> Option<String> {
+        route(raw, &self.forge_maven, FORGE_MAVEN, FORGE_MAVEN)
+            .or_else(|| route(raw, &self.neoforge_maven, NEOFORGE_MAVEN, NEOFORGE_MAVEN))
+            .or_else(|| self.library_url(raw))
     }
 
     pub fn library_url(&self, raw: &str) -> Option<String> {
