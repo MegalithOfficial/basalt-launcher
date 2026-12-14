@@ -34,12 +34,6 @@ fn save_pin(
 }
 
 impl Session {
-    fn instance(&self, id: &str) -> Result<crate::Instance, Error> {
-        basalt_instances::get(self.root(), id)
-            .map_err(Error::Instance)?
-            .ok_or_else(|| Error::UnknownInstance(id.to_owned()))
-    }
-
     pub async fn list_java(&self) -> Result<Vec<Runtime>, Error> {
         Ok(basalt_java::discover(self.root()).await?)
     }

@@ -183,6 +183,7 @@ impl Pack {
                     key.as_str(),
                     "minecraft" | "fabric" | "forge" | "neoforge" | "quilt"
                 ) || value.trim().is_empty()
+                    || value.contains(char::is_control)
             })
         {
             return Err(Error::Format);

@@ -5,6 +5,7 @@ mod browser;
 mod bulk;
 mod catalog;
 mod client;
+mod instances;
 #[cfg(test)]
 mod integration;
 mod java;
@@ -18,6 +19,7 @@ pub use basalt_core::Endpoints;
 pub use basalt_instances::Instance;
 pub use browser::{BrowserDownload, DownloadWatch};
 pub use catalog::Metadata;
+pub use instances::{Installation, InstanceEdit, InstanceStatus, Loader, PackwizState};
 pub use java::{JavaStatus, Runtime};
 pub use logging::Record;
 pub use natives::PreparedLibraries;
@@ -36,6 +38,8 @@ pub enum Error {
     Java(#[from] basalt_java::Error),
     #[error("Unknown instance: {0}")]
     UnknownInstance(String),
+    #[error("Invalid loader or missing loader version")]
+    InvalidLoader,
     #[error("Instance {0} has no Minecraft version")]
     MissingMinecraft(String),
     #[error("Instance uses Minecraft {actual}, not {requested}")]
@@ -212,7 +216,7 @@ impl Session {
         )?;
         let mut tasks = Tasks::load(storage.clone())?;
         let logging = logging::Logs::start(storage.root(), level)?;
-        packwiz::recover(storage.root(), &mut tasks);
+        instances::recover(storage.root(), &mut tasks);
         for section in &invalid {
             tracing::warn!(
                 section,
@@ -287,6 +291,11 @@ impl Session {
 
     pub fn save_memory(&mut self, target: Target, memory: Memory) -> Result<(), Error> {
         let memory = memory.validate()?;
+        if target == Target::Game {
+            for item in self.instances()? {
+                memory.resolve(item.min_memory_mb, item.max_memory_mb)?;
+            }
+        }
         self.persist(target.section(), memory)?;
         match target {
             Target::Game => self.game = memory,

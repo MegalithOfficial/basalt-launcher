@@ -11,13 +11,25 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
     pub name: String,
     pub created_at: u64,
     pub versions: BTreeMap<String, String>,
     pub launch_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_versions: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_memory_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u32>,
+    #[serde(skip)]
+    directory: PathBuf,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
 }
 
 pub struct Import {
@@ -36,12 +48,14 @@ pub fn get(root: &Path, id: &str) -> io::Result<Option<Instance>> {
     if Uuid::parse_str(id).is_err() {
         return Ok(None);
     }
-    let directory = library(root)?.join(id);
-    check_local_path(&directory)?;
-    if !directory.try_exists()? {
-        return Ok(None);
+    let mut matches = list(root)?.into_iter().filter(|item| item.id == id);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(io::Error::other(format!(
+            "Multiple instance folders claim ID {id}"
+        )));
     }
-    read_instance(&directory, id).map(Some)
+    Ok(first)
 }
 
 pub fn list(root: &Path) -> io::Result<Vec<Instance>> {
@@ -53,10 +67,10 @@ pub fn list(root: &Path) -> io::Result<Vec<Instance>> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if Uuid::parse_str(&name).is_err() {
+        if name.starts_with('.') || !entry.file_type()?.is_dir() {
             continue;
         }
-        match read_instance(&entry.path(), &name) {
+        match read_instance(&entry.path()) {
             Ok(instance) => result.push(instance),
             Err(error) => tracing::warn!(id=%name, %error, "Skipping unreadable instance"),
         }
@@ -65,14 +79,27 @@ pub fn list(root: &Path) -> io::Result<Vec<Instance>> {
     Ok(result)
 }
 
-fn read_instance(directory: &Path, id: &str) -> io::Result<Instance> {
+fn read_instance(directory: &Path) -> io::Result<Instance> {
     check_local_path(directory)?;
     let path = directory.join("instance.json");
     check_local_path(&path)?;
-    let instance: Instance = serde_json::from_reader(fs::File::open(path)?)?;
-    if instance.id != id || instance.name.contains(char::is_control) {
+    let mut instance: Instance = serde_json::from_reader(fs::File::open(path)?)?;
+    if Uuid::parse_str(&instance.id).is_err()
+        || instance.name.trim().is_empty()
+        || instance.name.contains(char::is_control)
+        || instance
+            .launch_version
+            .as_deref()
+            .is_some_and(|v| v.contains(char::is_control))
+        || instance
+            .versions
+            .iter()
+            .chain(instance.installed_versions.iter().flatten())
+            .any(|(k, v)| k.contains(char::is_control) || v.contains(char::is_control))
+    {
         return Err(io::Error::other("Invalid instance identity"));
     }
+    instance.directory = directory.to_owned();
     Ok(instance)
 }
 
@@ -82,23 +109,92 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+pub fn available_name(root: &Path, name: &str, except: Option<&str>) -> io::Result<String> {
+    let base = name.trim();
+    if base.is_empty() || base.contains(char::is_control) {
+        return Err(io::Error::other("Invalid instance name"));
+    }
+    let existing = list(root)?;
+    let mut name = base.to_owned();
+    let mut suffix = 2;
+    while existing
+        .iter()
+        .any(|item| Some(item.id.as_str()) != except && item.name.eq_ignore_ascii_case(&name))
+    {
+        name = format!("{base} ({suffix})");
+        suffix += 1;
+    }
+    Ok(name)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PackwizState {
+    Absent,
+    Present,
+    Invalid,
+}
+
+#[derive(Deserialize)]
+struct PackRecord {
+    source: String,
+    revision: String,
+    #[serde(rename = "files")]
+    _files: Vec<serde::de::IgnoredAny>,
+}
+
+pub struct Layout {
+    pub game_present: bool,
+    pub packwiz: PackwizState,
+}
+
+pub fn layout(root: &Path, item: &Instance) -> io::Result<Layout> {
+    let directory = &item.directory;
+    if directory.parent() != Some(library(root)?.as_path()) {
+        return Err(io::Error::other("Unexpected instance directory"));
+    }
+    check_local_path(directory)?;
+    let game = directory.join("game");
+    let pack = directory.join("packwiz.json");
+    check_local_path(&game)?;
+    check_local_path(&pack)?;
+    Ok(Layout {
+        game_present: game.is_dir(),
+        packwiz: if !pack.try_exists()? {
+            PackwizState::Absent
+        } else if pack.is_file()
+            && serde_json::from_reader::<_, PackRecord>(fs::File::open(pack)?)
+                .is_ok_and(|record| !record.source.is_empty() && !record.revision.is_empty())
+        {
+            PackwizState::Present
+        } else {
+            PackwizState::Invalid
+        },
+    })
+}
+
+/// Replace only the descriptor, never the game directory or pack manifest.
+pub fn save(root: &Path, original: &Instance, instance: &Instance) -> io::Result<()> {
+    let directory = &instance.directory;
+    if directory.parent() != Some(library(root)?.as_path())
+        || instance.id != original.id
+        || read_instance(directory)? != *original
+    {
+        return Err(io::Error::other(
+            "Instance changed during editing. Reload it before saving",
+        ));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer_pretty(&mut temp, instance)?;
+    temp.as_file().sync_all()?;
+    temp.persist(directory.join("instance.json"))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
 impl Import {
     pub fn plan(root: &Path, name: &str, versions: BTreeMap<String, String>) -> io::Result<Self> {
         let directory = library(root)?;
-        let base = name.trim();
-        if base.is_empty() || base.contains(char::is_control) {
-            return Err(io::Error::other("Invalid instance name"));
-        }
-        let existing = list(root)?;
-        let mut name = base.to_owned();
-        let mut suffix = 2;
-        while existing
-            .iter()
-            .any(|item| item.name.eq_ignore_ascii_case(&name))
-        {
-            name = format!("{base} ({suffix})");
-            suffix += 1;
-        }
+        let name = available_name(root, name, None)?;
         let id = Uuid::new_v4().to_string();
         let created_at = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -108,11 +204,17 @@ impl Import {
             staging: directory.join(format!(".import-{id}")),
             destination: directory.join(&id),
             instance: Instance {
+                directory: directory.join(&id),
                 id,
                 name,
                 versions,
                 created_at,
                 launch_version: None,
+                installed_versions: None,
+                notes: None,
+                min_memory_mb: None,
+                max_memory_mb: None,
+                other: BTreeMap::new(),
             },
         })
     }
@@ -124,13 +226,18 @@ impl Import {
         fs::create_dir(&self.staging)
     }
 
-    pub fn prepare(&self, pack_metadata: &[u8]) -> io::Result<PathBuf> {
+    pub fn prepare_game(&self) -> io::Result<PathBuf> {
         let game = self.staging.join("game");
         fs::create_dir(&game)?;
         write_new(
             &self.staging.join("instance.json"),
             &serde_json::to_vec_pretty(&self.instance)?,
         )?;
+        Ok(game)
+    }
+
+    pub fn prepare(&self, pack_metadata: &[u8]) -> io::Result<PathBuf> {
+        let game = self.prepare_game()?;
         write_new(&self.staging.join("packwiz.json"), pack_metadata)?;
         Ok(game)
     }
@@ -155,6 +262,36 @@ impl Import {
         match fs::remove_dir_all(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Installation {
+    MissingVersion,
+    Pending,
+    VersionChanged,
+    Unverified,
+}
+
+impl Instance {
+    pub fn installation(&self) -> Installation {
+        if self
+            .versions
+            .get("minecraft")
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            Installation::MissingVersion
+        } else if self
+            .installed_versions
+            .as_ref()
+            .is_some_and(|installed| installed != &self.versions)
+        {
+            Installation::VersionChanged
+        } else if self.launch_version.is_some() || self.installed_versions.is_some() {
+            Installation::Unverified
+        } else {
+            Installation::Pending
         }
     }
 }

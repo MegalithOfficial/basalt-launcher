@@ -10,5 +10,6 @@ basalt-platform.workspace = true
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile.workspace = true
 tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }

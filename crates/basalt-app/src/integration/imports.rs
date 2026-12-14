@@ -493,3 +493,19 @@ async fn browser_cancellation_and_foreign_pages_never_start_an_import() {
     assert!(session.storage.pending().unwrap().is_empty());
     assert!(!session.root().join("instances").exists());
 }
+
+#[tokio::test]
+async fn packwiz_loader_control_characters_never_reach_an_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = open(&dir);
+    let pack = write_pack(&dir, "files = []");
+    let metadata = fs::read_to_string(&pack)
+        .unwrap()
+        .replace("'0.16.0'", r#""0.16.0\u001b[2J""#);
+    fs::write(&pack, metadata).unwrap();
+    assert!(matches!(
+        session.import_packwiz(&pack, None, None, pending()).await,
+        Err(Error::Pack(PackError::Format))
+    ));
+    assert!(session.instances().unwrap().is_empty());
+}

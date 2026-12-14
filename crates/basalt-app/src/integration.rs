@@ -466,6 +466,7 @@ async fn curseforge_splits_after_deduplication_and_matches_out_of_order_batches(
 }
 
 mod imports;
+mod instance_management;
 
 #[tokio::test]
 async fn library_mirror_fetches_shared_content_once_and_repairs_corrupt_jar() {

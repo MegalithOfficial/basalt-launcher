@@ -664,6 +664,7 @@ dependencies = [
  "basalt-platform",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "uuid",
 ]

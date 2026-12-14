@@ -1,3 +1,4 @@
+use crate::instances::IMPORT;
 use crate::{Endpoints, Error, Instance, Session, transfer::Transfer};
 use basalt_core::Url;
 use basalt_instances::Import;
@@ -100,7 +101,6 @@ impl Session {
     }
 }
 
-const IMPORT: &str = "packwiz-import";
 const MAX_FILE_BYTES: u64 = u32::MAX as u64;
 
 async fn local_file(path: &Path) -> Result<fs::File, Error> {
@@ -110,20 +110,6 @@ async fn local_file(path: &Path) -> Result<fs::File, Error> {
         return Err(PackError::Path.into());
     }
     fs::File::open(path).await.map_err(Error::PackFile)
-}
-
-pub(super) fn recover(root: &Path, tasks: &mut basalt_tasks::Tasks) {
-    let pending: Vec<_> = tasks
-        .interrupted()
-        .iter()
-        .filter(|op| op.kind == IMPORT)
-        .map(|op| op.id)
-        .collect();
-    for id in pending {
-        if let Err(error) = tasks.recover(id, |op| Import::recover(root, &op.resource)) {
-            tracing::warn!(id, %error, "Pack import cleanup still pending");
-        }
-    }
 }
 
 impl PackPreview {
@@ -163,10 +149,6 @@ impl PackPreview {
 }
 
 impl Session {
-    pub fn instances(&self) -> Result<Vec<Instance>, Error> {
-        basalt_instances::list(self.root()).map_err(Error::Instance)
-    }
-
     /// Import into a fresh instance. No game or loader is executed.
     pub async fn import_packwiz(
         &mut self,
@@ -190,7 +172,7 @@ impl Session {
         open: impl AsyncFnMut(&crate::BrowserDownload) -> Result<crate::DownloadWatch, Error>,
     ) -> Result<Instance, Error> {
         let root = self.root().to_owned();
-        recover(&root, &mut self.tasks);
+        crate::instances::recover(&root, &mut self.tasks);
         tokio::pin!(cancel);
         let (source, preview) = tokio::select! {
             biased;

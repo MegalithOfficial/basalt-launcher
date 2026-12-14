@@ -1,4 +1,4 @@
-use basalt_app::{Memory, Session, Target, parse_level};
+use basalt_app::{InstanceEdit, Loader, Memory, Session, Target, parse_level};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     io::{self, IsTerminal, Write},
@@ -48,6 +48,22 @@ struct UrlOptions {
     reset: bool,
 }
 
+#[derive(clap::Args)]
+struct LoaderOptions {
+    #[arg(long, requires = "loader_version", value_parser = ["fabric","quilt","forge","neoforge"])]
+    loader: Option<String>,
+    #[arg(long, requires = "loader")]
+    loader_version: Option<String>,
+}
+
+impl LoaderOptions {
+    fn requested(self) -> Option<Loader> {
+        self.loader
+            .zip(self.loader_version)
+            .map(|(kind, version)| Loader::Modded { kind, version })
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show or update service URLs. Omitted options keep their saved values.
@@ -89,6 +105,40 @@ enum Command {
         majors: Vec<u32>,
         #[arg(long)]
         instance: Option<String>,
+    },
+    /// Create an empty game directory for a known Minecraft version.
+    CreateInstance {
+        name: String,
+        version: String,
+        #[command(flatten)]
+        loader: LoaderOptions,
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Show requested versions, installation state and memory without network access.
+    InstanceStatus { id: String },
+    /// Change only the supplied fields. Empty notes clear the saved text.
+    EditInstance {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        #[command(flatten)]
+        loader: LoaderOptions,
+        #[arg(long, conflicts_with = "loader")]
+        vanilla: bool,
+        #[arg(long)]
+        min_mb: Option<u32>,
+        #[arg(long)]
+        max_mb: Option<u32>,
+        /// Clear both overrides before applying any new limits.
+        #[arg(long)]
+        reset_memory: bool,
+        #[arg(long)]
+        offline: bool,
     },
     /// List development instances.
     Instances,
@@ -196,6 +246,16 @@ fn print_cache(
         "{} verified files, {} reused, {} bytes",
         p.verified, p.reused, p.verified_bytes
     )
+}
+
+fn print_instance(
+    out: &mut impl Write,
+    result: basalt_app::Metadata<basalt_app::Instance>,
+) -> io::Result<()> {
+    for warning in result.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    writeln!(out, "{}\t{}", result.value.id, result.value.name)
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -344,13 +404,115 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             return Ok(());
         }
+        Some(Command::CreateInstance {
+            name,
+            version,
+            loader,
+            offline,
+        }) => {
+            let result = session
+                .create_instance(
+                    &name,
+                    &version,
+                    loader.requested().unwrap_or(Loader::Vanilla),
+                    offline,
+                )
+                .await?;
+            print_instance(&mut out, result)?;
+            return Ok(());
+        }
+        Some(Command::EditInstance {
+            id,
+            name,
+            notes,
+            version,
+            loader,
+            vanilla,
+            min_mb,
+            max_mb,
+            reset_memory,
+            offline,
+        }) => {
+            let edit = InstanceEdit {
+                name,
+                notes,
+                version,
+                loader: if vanilla {
+                    Some(Loader::Vanilla)
+                } else {
+                    loader.requested()
+                },
+                min_mb,
+                max_mb,
+                reset_memory,
+            };
+            print_instance(&mut out, session.edit_instance(&id, edit, offline).await?)?;
+            return Ok(());
+        }
+        Some(Command::InstanceStatus { id }) => {
+            let status = session.instance_status(&id)?;
+            let item = status.instance;
+            writeln!(out, "{}\t{}", item.id, item.name)?;
+            for (component, version) in item.versions {
+                writeln!(out, "Requested {component}\t{version}")?;
+            }
+            writeln!(out, "Installation\t{:?}", status.installation)?;
+            writeln!(
+                out,
+                "Game directory\t{}",
+                if status.game_present {
+                    "present"
+                } else {
+                    "missing"
+                }
+            )?;
+            writeln!(
+                out,
+                "Last launch profile\t{}",
+                item.launch_version.as_deref().unwrap_or("none")
+            )?;
+            if let Some(installed) = item.installed_versions {
+                for (component, version) in installed {
+                    writeln!(out, "Installed {component}\t{version}")?;
+                }
+            }
+            writeln!(out, "Packwiz metadata\t{:?}", status.packwiz)?;
+            writeln!(
+                out,
+                "Memory\t{}–{} MiB",
+                status.memory.min_mb, status.memory.max_mb
+            )?;
+            writeln!(
+                out,
+                "Running\t{}",
+                status
+                    .running
+                    .map_or("unknown", |v| if v { "yes" } else { "no" })
+            )?;
+            if let Some(id) = status.active_task {
+                writeln!(out, "Active task\t{id}")?;
+            }
+            if let Some(id) = status.interrupted_task {
+                writeln!(out, "Interrupted task\t{id}")?;
+            }
+            if let Some(notes) = item.notes {
+                let notes: String = notes
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .collect();
+                writeln!(out, "Notes\t{notes}")?;
+            }
+            return Ok(());
+        }
         Some(Command::Instances) => {
             for instance in session.instances()? {
-                let status = instance
-                    .launch_version
-                    .as_deref()
-                    .unwrap_or("Game installation pending");
-                writeln!(out, "{}\t{}\t{}", instance.id, instance.name, status)?;
+                writeln!(
+                    out,
+                    "{}\t{}\t{:?}",
+                    instance.id,
+                    instance.name,
+                    instance.installation()
+                )?;
             }
             return Ok(());
         }
